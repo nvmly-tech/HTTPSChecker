@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Сборка PyInstaller
+build/
+dist/
+*.spec
+
+# Данные приложения: база истории и журнал ошибок
+# (обычно лежат в %APPDATA%, но при HTTPSCHECKER_DB=. окажутся здесь)
+*.db
+*.db-wal
+*.db-shm
+errors.log
+errors.log.old
+
+# Локальные настройки редакторов и инструментов
+.idea/
+.vscode/
+.claude/settings.local.json

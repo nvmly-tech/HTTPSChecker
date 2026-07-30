@@ -1,0 +1,74 @@
+"""Пути к пользовательским данным и значения по умолчанию."""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from . import APP_NAME
+
+DEFAULT_INTERVAL_SECONDS = 300
+DEFAULT_TIMEOUT_SECONDS = 10.0
+DEFAULT_RETENTION_DAYS = 30
+MIN_INTERVAL_SECONDS = 5
+MAX_WORKERS = 8
+USER_AGENT = f"{APP_NAME}/1.0 (+https://localhost)"
+
+# Пределы на длину того, что приходит извне и оседает в базе.
+# Заголовок ответа может быть до 64 КБ — без обрезки такой Location
+# добавлял бы по 64 КБ на каждую запись истории.
+MAX_URL_CHARS = 2048
+MAX_ERROR_CHARS = 512
+MAX_LOG_BYTES = 512 * 1024
+
+# За сколько дней до истечения сертификата подсвечивать запись в истории.
+CERT_WARN_DAYS = 14
+
+
+def data_dir() -> Path:
+    """Каталог для БД: %APPDATA%\\HTTPSChecker на Windows, XDG-каталог на прочих ОС."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    path = base / APP_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def db_path() -> Path:
+    """Путь к файлу БД. Переопределяется переменной окружения HTTPSCHECKER_DB."""
+    override = os.environ.get("HTTPSCHECKER_DB")
+    if override:
+        p = Path(override).expanduser()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+    return data_dir() / "history.db"
+
+
+def log_path() -> Path:
+    """Файл журнала ошибок — рядом с базой."""
+    return db_path().parent / "errors.log"
+
+
+def append_error_log(message: str) -> Path:
+    """Дописывает запись в журнал и возвращает путь к нему.
+
+    Нужен потому, что в собранном .exe окно консоли отсутствует и traceback
+    иначе просто исчезает. Показывать его пользователю целиком не стоит —
+    там пути и структура каталогов.
+    """
+    path = log_path()
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        if path.exists() and path.stat().st_size > MAX_LOG_BYTES:
+            path.replace(path.with_suffix(".log.old"))
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"\n===== {stamp} =====\n{message}\n")
+    except OSError:
+        pass  # некуда писать — не повод падать ещё раз
+    return path
