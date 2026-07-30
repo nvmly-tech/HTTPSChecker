@@ -105,7 +105,25 @@ preflight-запрос и получит отказ.
 
 ## Где лежат данные
 
-В контейнере — `/data/history.db` (том). При запуске без Docker путь берётся из
+В контейнере — `base/history.db` в каталоге проекта: `./base` смонтирован внутрь как
+`/data`. База лежит на виду, её можно скопировать или открыть просмотрщиком SQLite,
+не поднимая контейнер; каталог `base/` в git не попадает.
+
+Рядом появляются `history.db-wal` и `history.db-shm` — это части той же базы (режим WAL),
+последние изменения могут находиться именно в `-wal`. При копировании работающей базы
+берите все три файла либо снимайте согласованную копию:
+
+```
+docker exec httpschecker python -c "
+import sqlite3, sys
+src = sqlite3.connect('/data/history.db'); dst = sqlite3.connect('/data/.backup.tmp')
+src.backup(dst); dst.close(); src.close()" && mv base/.backup.tmp backup.db
+```
+
+При остановке `docker compose stop` служба закрывает базу штатно, WAL сливается в
+основной файл, и достаточно скопировать один `history.db`.
+
+При запуске без Docker путь берётся из
 пользовательского каталога ОС: `%APPDATA%\HTTPSChecker\` в Windows,
 `~/.local/share/HTTPSChecker/` в Linux, `~/Library/Application Support/` в macOS.
 
