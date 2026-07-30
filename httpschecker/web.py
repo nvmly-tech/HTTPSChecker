@@ -31,6 +31,7 @@ from .config import (
     MIN_INTERVAL_SECONDS,
     allowed_hosts,
     append_error_log,
+    safe_log_text,
 )
 from .db import Database
 from .export import write_history_csv
@@ -539,7 +540,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Свой формат: журнал контейнера читают как поток, без имени хоста.
-        print(f"{self.address_string()} {fmt % args}", flush=True)
+        # Строку запроса задаёт клиент, поэтому она проходит через очистку.
+        print(f"{self.address_string()} {safe_log_text(fmt % args)}", flush=True)
 
 
 class BoundedHTTPServer(ThreadingHTTPServer):

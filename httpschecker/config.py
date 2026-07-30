@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -92,6 +93,25 @@ def log_path() -> Path:
     return db_path().parent / "errors.log"
 
 
+# Управляющие символы, кроме табуляции и перевода строки: на них держится
+# читаемость traceback, а вот возврат каретки и escape-последовательности —
+# нет. \x7f-\x9f — это DEL и однобайтовые управляющие C1.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def safe_log_text(text: str, limit: int = 1000) -> str:
+    """Обезвреживает текст перед записью в журнал.
+
+    Строку запроса и заголовки задаёт клиент, а журнал читают в терминале:
+    escape-последовательности умеют перекрашивать вывод, чистить экран и
+    прятать строки, а возврат каретки — затирать уже написанное.
+    """
+    if not text:
+        return text
+    cleaned = _CONTROL_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+
+
 def append_error_log(message: str) -> Path:
     """Дописывает запись в журнал и возвращает путь к нему.
 
@@ -104,7 +124,9 @@ def append_error_log(message: str) -> Path:
         if path.exists() and path.stat().st_size > MAX_LOG_BYTES:
             path.replace(path.with_suffix(".log.old"))
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(f"\n===== {stamp} =====\n{message}\n")
+            # В трассировку попадают строки от чужих серверов, а файл потом
+            # читают в терминале — управляющие символы обезвреживаем и здесь.
+            fh.write(f"\n===== {stamp} =====\n{safe_log_text(message, limit=20000)}\n")
     except OSError:
         pass  # некуда писать — не повод падать ещё раз
     return path
