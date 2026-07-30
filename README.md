@@ -1,10 +1,8 @@
 # HTTPSChecker
 
-Периодически проверяет доступность указанных HTTP(S)-адресов и ведёт журнал каждой
-проверки в SQLite. Два интерфейса поверх одного движка:
-
-- **веб** — служба в Docker, страница на `http://localhost:55667`;
-- **окно** — настольное приложение на tkinter для Windows 10/11.
+Служба в Docker: периодически проверяет доступность указанных HTTP(S)-адресов,
+ведёт журнал каждой проверки в SQLite и показывает его на странице
+`http://localhost:55667`.
 
 Только стандартная библиотека Python 3.11+ — ни одной внешней зависимости.
 
@@ -72,35 +70,20 @@ preflight-запрос и получит отказ.
 `read_only`-корнем, `cap_drop: ALL` и `no-new-privileges`. Записывается только том `/data`.
 `docker stop` обрабатывается корректно: служба закрывает базу и выходит с кодом 0.
 
-## Запуск настольной версии
-
-```
-python main.py
-```
-
-Требуется Python 3.11+ с tkinter (входит в стандартный установщик python.org для Windows).
-В образ tkinter не ставится — там работает веб-версия.
-
-## Сборка .exe
-
-```
-python -m pip install pyinstaller
-build_exe.bat
-```
-
-Результат — `dist\HTTPSChecker.exe`, запускается без установленного Python.
-
 ## Где лежат данные
 
-В контейнере — `/data/history.db` (том). В настольной версии —
-`%APPDATA%\HTTPSChecker\history.db` (на Linux/macOS — соответствующий пользовательский каталог).
-Рядом — `errors.log` с подробностями непредвиденных ошибок: в собранном `.exe` консоли нет,
-и без журнала traceback просто исчезал бы. Файлы базы создаются с правами `0600`.
-Путь можно переопределить переменной окружения `HTTPSCHECKER_DB`, например для портативного режима:
+В контейнере — `/data/history.db` (том). При запуске без Docker путь берётся из
+пользовательского каталога ОС: `%APPDATA%\HTTPSChecker\` в Windows,
+`~/.local/share/HTTPSChecker/` в Linux, `~/Library/Application Support/` в macOS.
+
+Рядом — `errors.log` с подробностями непредвиденных ошибок: в журнал контейнера
+попадает только краткое сообщение, а traceback без файла просто исчезал бы.
+Файлы базы создаются с правами `0600`.
+
+Путь переопределяется переменной `HTTPSCHECKER_DB`:
 
 ```
-set HTTPSCHECKER_DB=.\history.db
-python main.py
+HTTPSCHECKER_DB=./history.db python server.py
 ```
 
 ## Структура
@@ -108,7 +91,6 @@ python main.py
 | Файл | Назначение |
 | --- | --- |
 | `server.py` | точка входа веб-версии: порт, сигналы, корректная остановка |
-| `main.py` | точка входа настольной версии, DPI-awareness для Windows |
 | `httpschecker/config.py` | пути к данным, значения по умолчанию |
 | `httpschecker/models.py` | `Target`, `CheckResult` |
 | `httpschecker/db.py` | схема SQLite, CRUD, статистика, ретеншн |
@@ -116,8 +98,7 @@ python main.py
 | `httpschecker/scheduler.py` | фоновый поток расписания + пул воркеров |
 | `httpschecker/web.py` | HTTP-сервер, JSON-API, выгрузка CSV |
 | `httpschecker/web_page.py` | единственная страница интерфейса (HTML/CSS/JS внутри) |
-| `httpschecker/ui.py` | окно на tkinter: таблицы, диалоги |
-| `httpschecker/formatting.py` | общее представление данных для обоих интерфейсов |
+| `httpschecker/formatting.py` | представление данных: состояния, сроки, интервалы |
 | `httpschecker/export.py` | выгрузка истории в CSV |
 | `Dockerfile`, `docker-compose.yml` | сборка и запуск службы |
 

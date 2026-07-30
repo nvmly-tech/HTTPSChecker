@@ -12,6 +12,9 @@ from . import APP_NAME
 DEFAULT_INTERVAL_SECONDS = 300
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_RETENTION_DAYS = 30
+# Десять лет. Ограничение не косметическое: на очень больших значениях
+# timedelta при вычислении границы очистки переполняется.
+MAX_RETENTION_DAYS = 3650
 MIN_INTERVAL_SECONDS = 5
 MAX_WORKERS = 8
 USER_AGENT = f"{APP_NAME}/1.0 (+https://localhost)"
@@ -65,9 +68,8 @@ def log_path() -> Path:
 def append_error_log(message: str) -> Path:
     """Дописывает запись в журнал и возвращает путь к нему.
 
-    Нужен потому, что в собранном .exe окно консоли отсутствует и traceback
-    иначе просто исчезает. Показывать его пользователю целиком не стоит —
-    там пути и структура каталогов.
+    Traceback не показываем пользователю целиком — там пути и структура
+    каталогов; наружу уходит короткое сообщение со ссылкой на этот файл.
     """
     path = log_path()
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")

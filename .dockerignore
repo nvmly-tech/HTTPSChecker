@@ -9,17 +9,8 @@ __pycache__/
 .venv/
 venv/
 
-build/
-dist/
-*.spec
-build_exe.bat
-
 *.db
 *.db-wal
 *.db-shm
 errors.log
 errors.log.old
-
-# Десктопная часть в образ не входит: tkinter туда не ставится
-main.py
-httpschecker/ui.py

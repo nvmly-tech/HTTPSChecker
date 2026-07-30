@@ -22,9 +22,8 @@ from urllib.parse import parse_qs, urlparse
 from . import APP_NAME, __version__
 from .checker import normalize_url, redact_url, validate_url
 from .config import (
-    DEFAULT_INTERVAL_SECONDS,
     DEFAULT_RETENTION_DAYS,
-    DEFAULT_TIMEOUT_SECONDS,
+    MAX_RETENTION_DAYS,
     MIN_INTERVAL_SECONDS,
     append_error_log,
 )
@@ -152,7 +151,11 @@ class WebApp:
     # ------------------------------------------------------------- изменения
 
     def parse_target(self, payload: dict[str, Any], existing: Optional[Target] = None) -> Target:
-        """Разбирает и проверяет данные формы. Правила те же, что в окне на Tk."""
+        """Разбирает и проверяет данные формы.
+
+        Проверка на сервере, а не только в разметке: поля формы легко обойти,
+        а цель из базы потом уйдёт в реальный запрос.
+        """
         url = normalize_url(str(payload.get("url", "")))
         if not url:
             raise ApiError("Укажите адрес")
@@ -356,8 +359,10 @@ class Handler(BaseHTTPRequestHandler):
     def _settings(self) -> None:
         payload = self._json_body()
         days = _as_int(payload.get("retention_days", DEFAULT_RETENTION_DAYS), "Срок хранения")
-        if days < 0:
-            raise ApiError("Срок хранения не может быть отрицательным")
+        # Верхняя граница не косметическая: без неё timedelta переполняется
+        # и обработчик падает вместо внятного ответа.
+        if not 0 <= days <= MAX_RETENTION_DAYS:
+            raise ApiError(f"Срок хранения — от 0 до {MAX_RETENTION_DAYS} дней")
         self.app.db.set_setting("retention_days", str(days))
         removed = self.app.db.purge_old_checks(days)
         self._send_json({"retention_days": days, "removed": removed})
