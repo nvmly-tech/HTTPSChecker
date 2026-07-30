@@ -20,6 +20,7 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HTTPSChecker</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   :root {
     color-scheme: light dark;
@@ -472,6 +473,22 @@ setInterval(refresh, 3000);
 """
 
 
+# Иконка вкладки. Свой файл, а не data-URI: так в политике достаточно
+# img-src 'self' и не приходится разрешать схему data:. Заодно на этот адрес
+# отвечает и автоматический запрос браузера за /favicon.ico.
+# Галочка на плашке цвета интерфейса; в тёмной теме плашка светлее.
+FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    .tile { fill: #2456c7 }
+    @media (prefers-color-scheme: dark) { .tile { fill: #5b8cff } }
+  </style>
+  <rect class="tile" width="32" height="32" rx="7"/>
+  <path d="M9 16.5l4.6 4.6L23 11.7" fill="none" stroke="#fff"
+        stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+"""
+
+
 def _hash(content: str) -> str:
     """Хеш содержимого встроенного блока в формате, который понимает браузер."""
     digest = hashlib.sha256(content.encode("utf-8")).digest()
@@ -495,6 +512,7 @@ PAGE_CSP = "; ".join(
         f"script-src {_hash(_block('script'))}",
         f"style-src {_hash(_block('style'))}",
         "connect-src 'self'",   # fetch к своему же API
+        "img-src 'self'",       # иконка вкладки; при default-src 'none' без этого не загрузится
         "form-action 'self'",
         "base-uri 'none'",
         "frame-ancestors 'none'",

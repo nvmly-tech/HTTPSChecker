@@ -39,7 +39,7 @@ from .formatting import check_tag, check_verdict, format_cert, format_interval, 
 from .models import CheckResult, Target
 from .notifications import TelegramNotifier
 from .scheduler import Scheduler
-from .web_page import DATA_CSP, PAGE, PAGE_CSP
+from .web_page import DATA_CSP, FAVICON, PAGE, PAGE_CSP
 
 _HISTORY_LIMIT = 500
 _MAX_BODY_BYTES = 64 * 1024
@@ -272,6 +272,7 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch(
             [
                 (r"^/$", self._page),
+                (r"^/favicon\.(svg|ico)$", self._favicon),
                 (r"^/healthz$", self._healthz),
                 (r"^/api/state$", self._state),
                 (r"^/api/targets/(\d+)/history$", self._history),
@@ -346,6 +347,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _page(self) -> None:
         self._send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8", csp=PAGE_CSP)
+
+    def _favicon(self, _suffix: str = "svg") -> None:
+        # На /favicon.ico отвечаем тем же SVG: браузер ориентируется на
+        # Content-Type, а страница и так указывает адрес явно.
+        self._send_bytes(FAVICON.encode("utf-8"), "image/svg+xml; charset=utf-8")
 
     def _healthz(self) -> None:
         self._send_json(
