@@ -25,6 +25,7 @@ from .config import (
     DEFAULT_RETENTION_DAYS,
     MAX_RETENTION_DAYS,
     MIN_INTERVAL_SECONDS,
+    allowed_hosts,
     append_error_log,
 )
 from .db import Database
@@ -41,6 +42,16 @@ _MAX_BODY_BYTES = 64 * 1024
 # потребует preflight-запрос и получит отказ. Дешёвая защита от CSRF, пока
 # у интерфейса нет собственной аутентификации.
 _GUARD_HEADER = "X-HTTPSChecker"
+
+
+def request_host(raw: Optional[str]) -> str:
+    """Имя из заголовка Host без порта, в нижнем регистре."""
+    host = (raw or "").strip()
+    if host.startswith("["):  # IPv6 в скобках: [::1]:55667
+        return host[1:].split("]", 1)[0].lower()
+    if host.count(":") == 1:  # host:port; голый IPv6 содержит больше двоеточий
+        host = host.rsplit(":", 1)[0]
+    return host.lower()
 
 
 class ApiError(Exception):
@@ -277,6 +288,23 @@ class Handler(BaseHTTPRequestHandler):
             guard=True,
         )
 
+    def _check_host(self) -> None:
+        """Отбивает обращения с чужим именем в Host.
+
+        Привязка к петле защищает от подключения из сети, но не от перепривязки
+        DNS: чужая страница на домене, который резолвится в 127.0.0.1, стала бы
+        для браузера тем же источником — и заголовок X-HTTPSChecker перестал бы
+        что-либо значить. Пустой Host (HTTP/1.0) пропускаем: браузеры его всегда
+        отправляют, а простые клиенты вроде curl --http1.0 — нет.
+        """
+        host = request_host(self.headers.get("Host"))
+        if host and host not in allowed_hosts():
+            raise ApiError(
+                f"Обращение с недопустимым Host: {host[:100]}. "
+                "Разрешённые имена задаются переменной HTTPSCHECKER_ALLOWED_HOSTS.",
+                HTTPStatus.MISDIRECTED_REQUEST,
+            )
+
     def _dispatch(self, routes: list[tuple[str, Callable]], guard: bool = False) -> None:
         path = urlparse(self.path).path
         for pattern, handler in routes:
@@ -284,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
             if not match:
                 continue
             try:
+                self._check_host()
                 if guard and self.headers.get(_GUARD_HEADER) != "1":
                     raise ApiError(
                         "Запрос отклонён: нет служебного заголовка", HTTPStatus.FORBIDDEN
@@ -473,9 +502,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         # Страница целиком локальная: запрещаем ей тянуть что-либо извне.
-        self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+        # frame-ancestors — против кликджекинга: интерфейс без аутентификации,
+        # встроенный в прозрачный iframe, кликается вслепую.
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+        )
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        # История — сведения о ваших сервисах, оседать в кеше им незачем.
+        self.send_header("Cache-Control", "no-store")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()

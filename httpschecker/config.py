@@ -36,6 +36,23 @@ CERT_WARN_DAYS = 14
 WEB_PORT = 55667
 WEB_BIND = "127.0.0.1"
 
+# Имена, с которыми разрешено обращаться к службе. Проверка нужна против
+# перепривязки DNS: чужая страница может завести домен, который сначала ведёт
+# на её адрес, а потом на 127.0.0.1 — и тогда браузер считает её тем же
+# источником, обходя разом и привязку к петле, и защиту от подделки запросов.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def allowed_hosts() -> frozenset[str]:
+    """Петля плюс имена из HTTPSCHECKER_ALLOWED_HOSTS (через запятую).
+
+    Расширять список нужно при работе за обратным прокси: туда браузер
+    придёт с доменным именем, а не с 127.0.0.1.
+    """
+    extra = os.environ.get("HTTPSCHECKER_ALLOWED_HOSTS", "")
+    names = {part.strip().lower() for part in extra.split(",") if part.strip()}
+    return frozenset(LOOPBACK_HOSTS | names)
+
 
 def data_dir() -> Path:
     """Каталог для БД: %APPDATA%\\HTTPSChecker на Windows, XDG-каталог на прочих ОС."""

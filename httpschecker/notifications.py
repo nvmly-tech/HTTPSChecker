@@ -24,6 +24,7 @@ import urllib.request
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urlparse
 
 from . import APP_NAME, __version__
 from .checker import redact_url
@@ -56,6 +57,38 @@ DOWN = "down"
 RECOVERED = "recovered"
 STILL_DOWN = "still_down"
 
+ALLOWED_API_SCHEMES = ("http", "https")
+
+
+class _ApiRedirect(urllib.request.HTTPRedirectHandler):
+    """Не даёт переходу увести отправку на другую схему."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        if urlparse(newurl).scheme not in ALLOWED_API_SCHEMES:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_opener(context: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    """Opener только для http(s).
+
+    build_opener() добавляет FileHandler, FTPHandler и DataHandler — с ними
+    адрес API вида file:///… был бы честно открыт, а токен из пути попал бы
+    в текст ошибки. Набор перечислен явно, как и в checker.py.
+    """
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=context),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+        _ApiRedirect(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
 
 @dataclass(frozen=True)
 class TelegramConfig:
@@ -72,6 +105,21 @@ class TelegramConfig:
     @property
     def configured(self) -> bool:
         return bool(self.token and self.chat_id)
+
+    def mask(self, text: str) -> str:
+        """Убирает токен из текста, который может попасть в журнал или в API.
+
+        Токен лежит в пути URL, а сообщения об ошибках у urllib местами этот
+        путь содержат — например, когда адрес API указывает не туда.
+        """
+        if not text or not self.token:
+            return text
+        masked = text.replace(self.token, "***")
+        # На случай, если в текст попал только идентификатор бота без секрета.
+        bot_id, _, secret = self.token.partition(":")
+        if secret and bot_id:
+            masked = masked.replace(secret, "***")
+        return masked
 
     @property
     def active(self) -> bool:
@@ -307,6 +355,14 @@ class TelegramNotifier:
             self._stop.wait(1.0)
 
     def _send(self, config: TelegramConfig, text: str) -> Optional[str]:
+        error = self._send_raw(config, text)
+        # Единая точка: что бы ни оказалось в тексте ошибки, токена там не будет.
+        return config.mask(error) if error else None
+
+    def _send_raw(self, config: TelegramConfig, text: str) -> Optional[str]:
+        if urlparse(config.api_base).scheme not in ALLOWED_API_SCHEMES:
+            return "TELEGRAM_API_BASE должен начинаться с http:// или https://"
+
         url = f"{config.api_base}/bot{config.token}/sendMessage"
         # Без parse_mode: в текст попадают строки от проверяемого сервера
         # (адрес перехода, сообщение об ошибке), и разметка позволила бы им
@@ -325,8 +381,7 @@ class TelegramNotifier:
                 },
             )
             try:
-                opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context))
-                with opener.open(request, timeout=SEND_TIMEOUT_SECONDS) as response:
+                with _build_opener(context).open(request, timeout=SEND_TIMEOUT_SECONDS) as response:
                     response.read(4096)
                 return None
             except urllib.error.HTTPError as exc:
