@@ -1,0 +1,359 @@
+"""Единственная страница веб-интерфейса.
+
+Держим её отдельным модулем, чтобы не мешать разметку с логикой в web.py.
+Ни одного внешнего ресурса: стили и скрипт встроены, шрифты системные —
+страница работает в изолированном контейнере и в сети без интернета.
+"""
+
+PAGE = """<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTPSChecker</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f8; --panel: #ffffff; --line: #dcdfe4; --text: #1b1d21;
+    --muted: #6b7280; --ok: #0a7a28; --fail: #b00020; --warn: #a05a00;
+    --accent: #2456c7; --accent-text: #ffffff; --row: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181d; --panel: #1e2127; --line: #2f333b; --text: #e6e8ec;
+      --muted: #9aa1ad; --ok: #46c46a; --fail: #ff6b7f; --warn: #e0a458;
+      --accent: #5b8cff; --accent-text: #0d1017; --row: #232730;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; z-index: 5;
+  }
+  h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 650; }
+  main { padding: 18px; display: grid; gap: 18px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .head {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    padding: 10px 14px; border-bottom: 1px solid var(--line);
+  }
+  .head h2 { font-size: 14px; margin: 0; font-weight: 600; }
+  .spacer { flex: 1; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 12px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr.pick { cursor: pointer; }
+  tbody tr.pick:hover { background: var(--row); }
+  tbody tr.sel { background: var(--row); box-shadow: inset 3px 0 0 var(--accent); }
+  td.wide { white-space: normal; min-width: 22ch; }
+  .ok { color: var(--ok); } .fail { color: var(--fail); } .warn { color: var(--warn); }
+  .off { color: var(--muted); }
+  button, .btn {
+    font: inherit; padding: 5px 11px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    text-decoration: none; display: inline-block;
+  }
+  button:hover, .btn:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button.link { border: none; background: none; color: var(--accent); padding: 2px 4px; }
+  .pill { padding: 2px 9px; border-radius: 99px; border: 1px solid var(--line); font-size: 12px; }
+  .muted { color: var(--muted); }
+  .empty { padding: 22px 14px; color: var(--muted); }
+  dialog {
+    border: 1px solid var(--line); border-radius: 10px; padding: 0;
+    background: var(--panel); color: var(--text); width: min(560px, 94vw);
+  }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  form.card { display: grid; gap: 12px; padding: 18px; }
+  label { display: grid; gap: 4px; font-size: 13px; }
+  input[type=text], input[type=number], select {
+    font: inherit; padding: 6px 9px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+  }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .checks { display: grid; gap: 7px; }
+  .checks label { grid-template-columns: auto 1fr; align-items: center; gap: 8px; }
+  .row-end { display: flex; gap: 8px; justify-content: flex-end; }
+  #toast {
+    position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 9px 16px; box-shadow: 0 6px 20px rgba(0,0,0,.18); display: none; max-width: 90vw;
+  }
+  @media (max-width: 720px) { .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>HTTPSChecker</h1>
+  <button id="monitor" class="primary">…</button>
+  <span id="monitor-state" class="pill muted">…</span>
+  <div class="spacer"></div>
+  <button id="add">Добавить адрес</button>
+  <button id="settings">Настройки</button>
+</header>
+
+<main>
+  <section>
+    <div class="head">
+      <h2>Проверяемые адреса</h2>
+      <div class="spacer"></div>
+      <span id="db" class="muted"></span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>URL</th><th>Интервал</th><th>Статус</th><th>Код</th><th>Ответ</th>
+          <th>Последняя проверка</th><th>Следующая</th><th></th>
+        </tr></thead>
+        <tbody id="targets"></tbody>
+      </table>
+    </div>
+    <div id="targets-empty" class="empty" hidden>Адресов пока нет — добавьте первый.</div>
+  </section>
+
+  <section>
+    <div class="head">
+      <h2>История проверок</h2>
+      <span id="stats" class="muted"></span>
+      <div class="spacer"></div>
+      <label style="grid-auto-flow: column; align-items: center; gap: 6px;">
+        <input type="checkbox" id="failures"> только ошибки
+      </label>
+      <a id="export" class="btn" href="/export.csv">Экспорт CSV</a>
+      <button id="clear">Очистить историю</button>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>Время</th><th>Итог</th><th>Код</th><th>Ответ</th><th>Сертификат</th><th>Подробности</th>
+        </tr></thead>
+        <tbody id="history"></tbody>
+      </table>
+    </div>
+    <div id="history-empty" class="empty">Выберите адрес, чтобы увидеть историю.</div>
+  </section>
+</main>
+
+<dialog id="editor"><form class="card" method="dialog">
+  <h2 id="editor-title" style="margin:0;font-size:15px;">Новый адрес</h2>
+  <label>URL<input type="text" id="f-url" placeholder="https://example.com" required></label>
+  <div class="grid2">
+    <label>Интервал, секунд<input type="number" id="f-interval" min="5" value="300"></label>
+    <label>Таймаут, секунд<input type="number" id="f-timeout" min="1" max="300" step="1" value="10"></label>
+    <label>Метод<select id="f-method"><option>GET</option><option>HEAD</option></select></label>
+    <label>Ожидаемый код <span class="muted">(пусто — 2xx/3xx)</span>
+      <input type="number" id="f-expected" min="100" max="599" placeholder="—"></label>
+  </div>
+  <div class="checks">
+    <label><input type="checkbox" id="f-verify" checked> Проверять TLS-сертификат</label>
+    <label><input type="checkbox" id="f-redirects" checked> Следовать за редиректами</label>
+    <label><input type="checkbox" id="f-private"> Разрешать редиректы во внутреннюю сеть</label>
+    <label><input type="checkbox" id="f-enabled" checked> Проверка включена</label>
+  </div>
+  <div class="row-end">
+    <button type="button" id="editor-cancel">Отмена</button>
+    <button type="button" id="editor-save" class="primary">Сохранить</button>
+  </div>
+</form></dialog>
+
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let selected = null, editing = null, targets = [];
+
+function toast(text, bad) {
+  const el = $("toast");
+  el.textContent = text;
+  el.style.borderColor = bad ? "var(--fail)" : "var(--line)";
+  el.style.display = "block";
+  clearTimeout(el._t);
+  el._t = setTimeout(() => (el.style.display = "none"), 4000);
+}
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-HTTPSChecker": "1" },
+    body: JSON.stringify(body),
+  };
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+const fmtTime = (iso) => {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return isNaN(d) ? iso : d.toLocaleString();
+};
+const fmtNext = (s) => {
+  if (s === null || s === undefined) return "—";
+  const m = String(Math.floor(s / 60)).padStart(2, "0");
+  return m + ":" + String(s % 60).padStart(2, "0");
+};
+const cell = (text, cls) => {
+  const td = document.createElement("td");
+  td.textContent = text === null || text === undefined || text === "" ? "—" : text;
+  if (cls) td.className = cls;
+  return td;
+};
+
+function renderTargets(list) {
+  targets = list;
+  const body = $("targets");
+  body.replaceChildren();
+  $("targets-empty").hidden = list.length > 0;
+  for (const t of list) {
+    const tr = document.createElement("tr");
+    tr.className = "pick" + (t.id === selected ? " sel" : "");
+    tr.onclick = (e) => { if (e.target.tagName !== "BUTTON") select(t.id); };
+    tr.append(
+      cell(t.url), cell(t.interval_text), cell(t.state, t.tag),
+      cell(t.last_status_code), cell(t.last_response_ms ?? null),
+      cell(fmtTime(t.last_started_at)), cell(fmtNext(t.next_run_in)),
+    );
+    const actions = document.createElement("td");
+    const mk = (label, fn) => {
+      const b = document.createElement("button");
+      b.className = "link"; b.textContent = label; b.onclick = fn; return b;
+    };
+    actions.append(
+      mk("проверить", () => act(() => api(`/api/targets/${t.id}/check`, {}), "Проверка запущена")),
+      mk(t.enabled ? "выключить" : "включить", () => act(() => api(`/api/targets/${t.id}/toggle`, {}))),
+      mk("изменить", () => openEditor(t)),
+      mk("удалить", () => {
+        if (confirm("Удалить адрес и всю его историю?\\n\\n" + t.url))
+          act(() => api(`/api/targets/${t.id}/delete`, {}), "Адрес удалён");
+      }),
+    );
+    tr.append(actions);
+    body.append(tr);
+  }
+}
+
+function renderHistory(data) {
+  const body = $("history");
+  body.replaceChildren();
+  const rows = data ? data.rows : [];
+  $("history-empty").hidden = rows.length > 0;
+  if (!data) { $("history-empty").textContent = "Выберите адрес, чтобы увидеть историю."; $("stats").textContent = ""; return; }
+  $("history-empty").textContent = "Проверок ещё не было.";
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    tr.append(cell(fmtTime(r.started_at)), cell(r.verdict, r.tag), cell(r.status_code),
+              cell(r.response_ms), cell(r.cert));
+    const info = cell(r.info); info.className = "wide"; tr.append(info);
+    body.append(tr);
+  }
+  const s = data.stats;
+  $("stats").textContent = s.total
+    ? `проверок: ${s.total} · успешных: ${s.ok} · доступность: ${s.uptime}% · среднее время: ${s.avg_ms ?? "—"} мс`
+    : "";
+}
+
+function select(id) {
+  selected = id;
+  $("export").href = "/export.csv?target=" + id;
+  refresh();
+}
+
+async function refresh() {
+  try {
+    const state = await api("/api/state");
+    $("db").textContent = state.db;
+    $("monitor").textContent = state.monitoring ? "Остановить мониторинг" : "Запустить мониторинг";
+    $("monitor-state").textContent = state.monitoring ? "работает" : "остановлен";
+    $("monitor-state").className = "pill " + (state.monitoring ? "ok" : "muted");
+    if (selected !== null && !state.targets.some((t) => t.id === selected)) selected = null;
+    if (selected === null && state.targets.length) selected = state.targets[0].id;
+    $("export").href = selected === null ? "/export.csv" : "/export.csv?target=" + selected;
+    renderTargets(state.targets);
+    renderHistory(selected === null ? null
+      : await api(`/api/targets/${selected}/history?failures=${$("failures").checked ? 1 : 0}`));
+  } catch (e) {
+    toast("Связь с сервером потеряна: " + e.message, true);
+  }
+}
+
+async function act(fn, okText) {
+  try { await fn(); if (okText) toast(okText); await refresh(); }
+  catch (e) { toast(e.message, true); }
+}
+
+function openEditor(t) {
+  editing = t ? t.id : null;
+  $("editor-title").textContent = t ? "Изменение адреса" : "Новый адрес";
+  $("f-url").value = t ? t.url : "";
+  $("f-interval").value = t ? t.interval_seconds : 300;
+  $("f-timeout").value = t ? t.timeout_seconds : 10;
+  $("f-method").value = t ? t.method : "GET";
+  $("f-expected").value = t && t.expected_status !== null ? t.expected_status : "";
+  $("f-verify").checked = t ? t.verify_tls : true;
+  $("f-redirects").checked = t ? t.follow_redirects : true;
+  $("f-private").checked = t ? t.allow_private_redirects : false;
+  $("f-enabled").checked = t ? t.enabled : true;
+  $("editor").showModal();
+}
+
+$("editor-cancel").onclick = () => $("editor").close();
+$("editor-save").onclick = async () => {
+  const payload = {
+    url: $("f-url").value,
+    interval_seconds: $("f-interval").value,
+    timeout_seconds: $("f-timeout").value,
+    method: $("f-method").value,
+    expected_status: $("f-expected").value === "" ? null : $("f-expected").value,
+    verify_tls: $("f-verify").checked,
+    follow_redirects: $("f-redirects").checked,
+    allow_private_redirects: $("f-private").checked,
+    enabled: $("f-enabled").checked,
+  };
+  if (!payload.verify_tls && String(payload.url).toLowerCase().startsWith("https://")) {
+    if (!confirm("Проверка сертификата отключена.\\n\\nПодлинность сервера и совпадение имени хоста " +
+                 "проверяться не будут: подмена соединения останется незамеченной. " +
+                 "Такие проверки помечаются в истории как «OK*».\\n\\nПродолжить?")) return;
+  }
+  try {
+    await api(editing === null ? "/api/targets" : "/api/targets/" + editing, payload);
+    $("editor").close();
+    toast(editing === null ? "Адрес добавлен" : "Изменения сохранены");
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+};
+
+$("add").onclick = () => openEditor(null);
+$("monitor").onclick = () => act(async () => {
+  const state = await api("/api/state");
+  await api("/api/monitoring", { running: !state.monitoring });
+});
+$("failures").onchange = refresh;
+$("clear").onclick = () => {
+  if (selected === null) return toast("Сначала выберите адрес", true);
+  if (confirm("Удалить историю выбранного адреса?"))
+    act(() => api("/api/history/clear", { target_id: selected }), "История очищена");
+};
+$("settings").onclick = async () => {
+  const state = await api("/api/state");
+  const value = prompt("Хранить историю, дней (0 — бессрочно):", state.retention_days);
+  if (value === null) return;
+  act(async () => {
+    const r = await api("/api/settings", { retention_days: value });
+    toast(`Сохранено. Удалено записей: ${r.removed}`);
+  });
+};
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+"""

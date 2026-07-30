@@ -1,0 +1,418 @@
+"""Веб-интерфейс: тот же движок проверок, управление через HTTP.
+
+Собран на http.server из стандартной библиотеки — приложение остаётся без
+внешних зависимостей, а образ получается минимальным. Страница отдаётся
+одним документом, без внешних ресурсов: контейнеру не нужен доступ в интернет
+ради шрифтов и скриптов.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import threading
+import traceback
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qs, urlparse
+
+from . import APP_NAME, __version__
+from .checker import normalize_url, redact_url, validate_url
+from .config import (
+    DEFAULT_INTERVAL_SECONDS,
+    DEFAULT_RETENTION_DAYS,
+    DEFAULT_TIMEOUT_SECONDS,
+    MIN_INTERVAL_SECONDS,
+    append_error_log,
+)
+from .db import Database
+from .export import write_history_csv
+from .formatting import check_tag, check_verdict, format_cert, format_interval, target_state
+from .models import CheckResult, Target
+from .scheduler import Scheduler
+from .web_page import PAGE
+
+_HISTORY_LIMIT = 500
+_MAX_BODY_BYTES = 64 * 1024
+# Заголовок, который нельзя подделать простой формой с чужого сайта: браузер
+# потребует preflight-запрос и получит отказ. Дешёвая защита от CSRF, пока
+# у интерфейса нет собственной аутентификации.
+_GUARD_HEADER = "X-HTTPSChecker"
+
+
+class ApiError(Exception):
+    """Ошибка, которую нужно показать пользователю как есть."""
+
+    def __init__(self, message: str, status: int = HTTPStatus.BAD_REQUEST):
+        super().__init__(message)
+        self.status = status
+
+
+class WebApp:
+    """Состояние службы: база, планировщик и лента последних событий."""
+
+    def __init__(self, db: Database):
+        self.db = db
+        self.scheduler = Scheduler(db, on_result=self._on_result)
+        self._events: deque[dict[str, Any]] = deque(maxlen=30)
+        self._lock = threading.Lock()
+
+    def _on_result(self, target: Target, result: CheckResult) -> None:
+        with self._lock:
+            self._events.appendleft(
+                {
+                    "at": result.started_at,
+                    "url": redact_url(target.url),
+                    "ok": result.ok,
+                    "status_code": result.status_code,
+                    "response_ms": result.response_ms,
+                    "error": result.error,
+                }
+            )
+
+    def events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._events)
+
+    def close(self) -> None:
+        self.scheduler.shutdown()
+        self.db.close()
+
+    # ------------------------------------------------------------------ данные
+
+    def target_json(self, target: Target) -> dict[str, Any]:
+        state, tag = target_state(target)
+        countdown = None
+        if target.enabled and target.id is not None and self.scheduler.running:
+            countdown = self.scheduler.next_run_in(target.id)
+        return {
+            "id": target.id,
+            "url": redact_url(target.url),
+            "interval_seconds": target.interval_seconds,
+            "interval_text": format_interval(target.interval_seconds),
+            "timeout_seconds": target.timeout_seconds,
+            "method": target.method,
+            "expected_status": target.expected_status,
+            "verify_tls": target.verify_tls,
+            "follow_redirects": target.follow_redirects,
+            "allow_private_redirects": target.allow_private_redirects,
+            "enabled": target.enabled,
+            "state": state,
+            "tag": tag,
+            "last_started_at": target.last_started_at,
+            "last_status_code": target.last_status_code,
+            "last_response_ms": target.last_response_ms,
+            "next_run_in": None if countdown is None else int(countdown),
+        }
+
+    def check_json(self, row: CheckResult) -> dict[str, Any]:
+        info = row.error or (redact_url(row.final_url) or "")
+        if row.verify_tls is False:
+            info = "Подлинность сертификата не проверялась" + (f" · {info}" if info else "")
+        return {
+            "id": row.id,
+            "started_at": row.started_at,
+            "verdict": check_verdict(row),
+            "tag": check_tag(row),
+            "status_code": row.status_code,
+            "response_ms": row.response_ms,
+            "cert": format_cert(row, date_text=(row.cert_expires_at or "")[:10]),
+            "info": info,
+        }
+
+    def state_json(self) -> dict[str, Any]:
+        targets = [self.target_json(t) for t in self.db.list_targets()]
+        return {
+            "app": f"{APP_NAME} {__version__}",
+            "db": str(self.db.path),
+            "monitoring": self.scheduler.running,
+            "retention_days": int(self.db.get_setting("retention_days", str(DEFAULT_RETENTION_DAYS)) or 0),
+            "targets": targets,
+            "events": self.events(),
+        }
+
+    def history_json(self, target_id: int, only_failures: bool) -> dict[str, Any]:
+        if self.db.get_target(target_id) is None:
+            raise ApiError("Адрес не найден", HTTPStatus.NOT_FOUND)
+        rows = self.db.list_checks(target_id, limit=_HISTORY_LIMIT, only_failures=only_failures)
+        stats = self.db.stats(target_id)
+        return {
+            "stats": {
+                "total": stats["total"],
+                "ok": stats["ok"],
+                "uptime": None if stats["uptime"] is None else round(stats["uptime"], 1),
+                "avg_ms": None if stats["avg_ms"] is None else round(stats["avg_ms"]),
+            },
+            "rows": [self.check_json(r) for r in rows],
+        }
+
+    # ------------------------------------------------------------- изменения
+
+    def parse_target(self, payload: dict[str, Any], existing: Optional[Target] = None) -> Target:
+        """Разбирает и проверяет данные формы. Правила те же, что в окне на Tk."""
+        url = normalize_url(str(payload.get("url", "")))
+        if not url:
+            raise ApiError("Укажите адрес")
+        error = validate_url(url)
+        if error:
+            raise ApiError(error)
+
+        interval = _as_int(payload.get("interval_seconds"), "Интервал")
+        if interval < MIN_INTERVAL_SECONDS:
+            raise ApiError(f"Минимальный интервал — {MIN_INTERVAL_SECONDS} с")
+
+        timeout = _as_float(payload.get("timeout_seconds"), "Таймаут")
+        if not 0.5 <= timeout <= 300:
+            raise ApiError("Таймаут допустим в диапазоне 0.5–300 с")
+
+        method = str(payload.get("method", "GET")).upper()
+        if method not in ("GET", "HEAD"):
+            raise ApiError("Метод должен быть GET или HEAD")
+
+        expected_raw = payload.get("expected_status")
+        expected: Optional[int] = None
+        if expected_raw not in (None, "", "null"):
+            expected = _as_int(expected_raw, "Ожидаемый код")
+            if not 100 <= expected <= 599:
+                raise ApiError("Ожидаемый код — число от 100 до 599")
+
+        return Target(
+            id=existing.id if existing else None,
+            url=url,
+            interval_seconds=interval,
+            timeout_seconds=timeout,
+            method=method,
+            expected_status=expected,
+            verify_tls=bool(payload.get("verify_tls", True)),
+            follow_redirects=bool(payload.get("follow_redirects", True)),
+            allow_private_redirects=bool(payload.get("allow_private_redirects", False)),
+            enabled=bool(payload.get("enabled", True)),
+            created_at=existing.created_at if existing else Target(url="").created_at,
+        )
+
+    def require_target(self, target_id: int) -> Target:
+        target = self.db.get_target(target_id)
+        if target is None:
+            raise ApiError("Адрес не найден", HTTPStatus.NOT_FOUND)
+        return target
+
+
+def _as_int(value: Any, label: str) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ApiError(f"{label}: нужно целое число") from None
+
+
+def _as_float(value: Any, label: str) -> float:
+    try:
+        return float(str(value).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        raise ApiError(f"{label}: нужно число") from None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"{APP_NAME}/{__version__}"
+    protocol_version = "HTTP/1.1"
+
+    @property
+    def app(self) -> WebApp:
+        return self.server.app  # type: ignore[attr-defined]
+
+    # ------------------------------------------------------------ маршрутизация
+
+    def do_GET(self) -> None:  # noqa: N802 — имя от BaseHTTPRequestHandler
+        self._dispatch(
+            [
+                (r"^/$", self._page),
+                (r"^/healthz$", self._healthz),
+                (r"^/api/state$", self._state),
+                (r"^/api/targets/(\d+)/history$", self._history),
+                (r"^/export\.csv$", self._export),
+            ]
+        )
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch(
+            [
+                (r"^/api/targets$", self._create),
+                (r"^/api/targets/(\d+)$", self._update),
+                (r"^/api/targets/(\d+)/delete$", self._delete),
+                (r"^/api/targets/(\d+)/check$", self._check_now),
+                (r"^/api/targets/(\d+)/toggle$", self._toggle),
+                (r"^/api/monitoring$", self._monitoring),
+                (r"^/api/history/clear$", self._clear_history),
+                (r"^/api/settings$", self._settings),
+            ],
+            guard=True,
+        )
+
+    def _dispatch(self, routes: list[tuple[str, Callable]], guard: bool = False) -> None:
+        path = urlparse(self.path).path
+        for pattern, handler in routes:
+            match = re.match(pattern, path)
+            if not match:
+                continue
+            try:
+                if guard and self.headers.get(_GUARD_HEADER) != "1":
+                    raise ApiError(
+                        "Запрос отклонён: нет служебного заголовка", HTTPStatus.FORBIDDEN
+                    )
+                handler(*match.groups())
+            except ApiError as exc:
+                self._send_json({"error": str(exc)}, status=exc.status)
+            except Exception:  # noqa: BLE001 — служба не должна падать от одного запроса
+                log = append_error_log(traceback.format_exc())
+                self._send_json(
+                    {"error": f"Внутренняя ошибка, подробности в журнале: {log}"},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+            return
+        self._send_json({"error": "Не найдено"}, status=HTTPStatus.NOT_FOUND)
+
+    # ---------------------------------------------------------------- страницы
+
+    def _page(self) -> None:
+        self._send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _healthz(self) -> None:
+        self._send_json({"ok": True, "monitoring": self.app.scheduler.running})
+
+    def _state(self) -> None:
+        self._send_json(self.app.state_json())
+
+    def _history(self, target_id: str) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        only_failures = query.get("failures", ["0"])[0] == "1"
+        self._send_json(self.app.history_json(int(target_id), only_failures))
+
+    def _export(self) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        raw = query.get("target", [""])[0]
+        target_id = int(raw) if raw.isdigit() else None
+        buffer = io.StringIO()
+        write_history_csv(self.app.db, buffer, target_id)
+        # BOM — чтобы Excel открыл кириллицу без плясок с кодировкой.
+        body = buffer.getvalue().encode("utf-8-sig")
+        self._send_bytes(
+            body,
+            "text/csv; charset=utf-8",
+            extra={"Content-Disposition": 'attachment; filename="httpschecker_history.csv"'},
+        )
+
+    # --------------------------------------------------------------- изменения
+
+    def _create(self) -> None:
+        target = self.app.parse_target(self._json_body())
+        target_id = self.app.db.add_target(target)
+        self._send_json({"id": target_id})
+
+    def _update(self, target_id: str) -> None:
+        existing = self.app.require_target(int(target_id))
+        target = self.app.parse_target(self._json_body(), existing)
+        self.app.db.update_target(target)
+        # Интервал мог измениться — пересчитываем расписание от текущего момента.
+        self.app.scheduler.reschedule_now(existing.id)
+        self._send_json({"id": existing.id})
+
+    def _delete(self, target_id: str) -> None:
+        target = self.app.require_target(int(target_id))
+        self.app.scheduler.forget(target.id)
+        self.app.db.delete_target(target.id)
+        self._send_json({"deleted": target.id})
+
+    def _check_now(self, target_id: str) -> None:
+        target = self.app.require_target(int(target_id))
+        self.app.scheduler.check_now(target)
+        self._send_json({"queued": target.id})
+
+    def _toggle(self, target_id: str) -> None:
+        target = self.app.require_target(int(target_id))
+        self.app.db.set_enabled(target.id, not target.enabled)
+        if target.enabled:
+            self.app.scheduler.forget(target.id)
+        else:
+            self.app.scheduler.reschedule_now(target.id)
+        self._send_json({"enabled": not target.enabled})
+
+    def _monitoring(self) -> None:
+        run = bool(self._json_body().get("running", True))
+        if run:
+            self.app.scheduler.start()
+        else:
+            self.app.scheduler.stop()
+        self._send_json({"monitoring": self.app.scheduler.running})
+
+    def _clear_history(self) -> None:
+        payload = self._json_body()
+        raw = payload.get("target_id")
+        target_id = int(raw) if raw not in (None, "", "all") else None
+        removed = self.app.db.clear_history(target_id)
+        self._send_json({"removed": removed})
+
+    def _settings(self) -> None:
+        payload = self._json_body()
+        days = _as_int(payload.get("retention_days", DEFAULT_RETENTION_DAYS), "Срок хранения")
+        if days < 0:
+            raise ApiError("Срок хранения не может быть отрицательным")
+        self.app.db.set_setting("retention_days", str(days))
+        removed = self.app.db.purge_old_checks(days)
+        self._send_json({"retention_days": days, "removed": removed})
+
+    # ----------------------------------------------------------------- утилиты
+
+    def _json_body(self) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ApiError("Некорректный Content-Length") from None
+        if length > _MAX_BODY_BYTES:
+            raise ApiError("Слишком большой запрос", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        if length <= 0:
+            return {}
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ApiError("Тело запроса не является корректным JSON") from None
+        if not isinstance(payload, dict):
+            raise ApiError("Ожидался объект JSON")
+        return payload
+
+    def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(body, "application/json; charset=utf-8", status=status)
+
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = HTTPStatus.OK,
+        extra: Optional[dict[str, str]] = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        # Страница целиком локальная: запрещаем ей тянуть что-либо извне.
+        self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Свой формат: журнал контейнера читают как поток, без имени хоста.
+        print(f"{self.address_string()} {fmt % args}", flush=True)
+
+
+def build_server(db: Database, bind: str, port: int) -> tuple[ThreadingHTTPServer, WebApp]:
+    app = WebApp(db)
+    server = ThreadingHTTPServer((bind, port), Handler)
+    server.daemon_threads = True
+    server.app = app  # type: ignore[attr-defined]
+    return server, app

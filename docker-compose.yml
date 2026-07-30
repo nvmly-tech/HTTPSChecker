@@ -1,0 +1,27 @@
+services:
+  httpschecker:
+    build: .
+    image: httpschecker:latest
+    container_name: httpschecker
+    restart: unless-stopped
+    ports:
+      # Слева — порт на хосте. Чтобы служба была видна только с этой машины,
+      # замените на "127.0.0.1:55667:55667": у интерфейса нет аутентификации.
+      - "55667:55667"
+    volumes:
+      # История переживает пересоздание контейнера.
+      - httpschecker-data:/data
+    environment:
+      # Часовой пояс влияет только на журнал; время на странице форматирует браузер.
+      TZ: ${TZ:-UTC}
+    # Служба только исходящие соединения и открывает — записывать ей некуда.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  httpschecker-data:

@@ -1,7 +1,10 @@
 # HTTPSChecker
 
-Настольное приложение для Windows 10/11: периодически проверяет доступность указанных
-HTTP(S)-адресов и ведёт журнал каждой проверки в SQLite.
+Периодически проверяет доступность указанных HTTP(S)-адресов и ведёт журнал каждой
+проверки в SQLite. Два интерфейса поверх одного движка:
+
+- **веб** — служба в Docker, страница на `http://localhost:55667`;
+- **окно** — настольное приложение на tkinter для Windows 10/11.
 
 Только стандартная библиотека Python 3.11+ — ни одной внешней зависимости.
 
@@ -16,13 +19,43 @@ HTTP(S)-адресов и ведёт журнал каждой проверки 
 - Сводка по адресу: число проверок, доступность в процентах, среднее время ответа.
 - Фильтр «только ошибки», экспорт истории в CSV, автоочистка записей старше N дней.
 
-## Запуск
+## Запуск в Docker
+
+```
+docker compose up -d --build
+```
+
+Интерфейс — `http://localhost:55667`. История лежит в томе `httpschecker-data`
+и переживает пересоздание контейнера.
+
+Без compose:
+
+```
+docker build -t httpschecker .
+docker run -d --name httpschecker -p 55667:55667 -v httpschecker-data:/data httpschecker
+```
+
+Настраивается переменными окружения: `HTTPSCHECKER_PORT` (по умолчанию 55667),
+`HTTPSCHECKER_BIND` (`0.0.0.0`), `HTTPSCHECKER_DB` (`/data/history.db`), `TZ`.
+
+**У интерфейса нет аутентификации.** Кто открыл страницу — тот заводит цели, а служба
+по ним ходит; в чужой сети это чужой инструмент для запросов от вашего имени. Публикуйте
+порт только на петлю (`-p 127.0.0.1:55667:55667`) либо закрывайте обратным прокси с
+авторизацией. Изменяющие запросы требуют заголовка `X-HTTPSChecker: 1` — это не замена
+аутентификации, а защита от подделки запроса формой с чужого сайта.
+
+Контейнер работает от непривилегированного пользователя (uid 10001), с
+`read_only`-корнем, `cap_drop: ALL` и `no-new-privileges`. Записывается только том `/data`.
+`docker stop` обрабатывается корректно: служба закрывает базу и выходит с кодом 0.
+
+## Запуск настольной версии
 
 ```
 python main.py
 ```
 
 Требуется Python 3.11+ с tkinter (входит в стандартный установщик python.org для Windows).
+В образ tkinter не ставится — там работает веб-версия.
 
 ## Сборка .exe
 
@@ -35,6 +68,7 @@ build_exe.bat
 
 ## Где лежат данные
 
+В контейнере — `/data/history.db` (том). В настольной версии —
 `%APPDATA%\HTTPSChecker\history.db` (на Linux/macOS — соответствующий пользовательский каталог).
 Рядом — `errors.log` с подробностями непредвиденных ошибок: в собранном `.exe` консоли нет,
 и без журнала traceback просто исчезал бы. Файлы базы создаются с правами `0600`.
@@ -49,13 +83,39 @@ python main.py
 
 | Файл | Назначение |
 | --- | --- |
-| `main.py` | точка входа, DPI-awareness для Windows |
+| `server.py` | точка входа веб-версии: порт, сигналы, корректная остановка |
+| `main.py` | точка входа настольной версии, DPI-awareness для Windows |
 | `httpschecker/config.py` | пути к данным, значения по умолчанию |
 | `httpschecker/models.py` | `Target`, `CheckResult` |
 | `httpschecker/db.py` | схема SQLite, CRUD, статистика, ретеншн |
 | `httpschecker/checker.py` | одна HTTP(S)-проверка + разбор TLS-сертификата |
 | `httpschecker/scheduler.py` | фоновый поток расписания + пул воркеров |
-| `httpschecker/ui.py` | окно, таблицы, диалоги |
+| `httpschecker/web.py` | HTTP-сервер, JSON-API, выгрузка CSV |
+| `httpschecker/web_page.py` | единственная страница интерфейса (HTML/CSS/JS внутри) |
+| `httpschecker/ui.py` | окно на tkinter: таблицы, диалоги |
+| `httpschecker/formatting.py` | общее представление данных для обоих интерфейсов |
+| `httpschecker/export.py` | выгрузка истории в CSV |
+| `Dockerfile`, `docker-compose.yml` | сборка и запуск службы |
+
+## HTTP-API
+
+Изменяющие запросы требуют заголовка `X-HTTPSChecker: 1`.
+
+| Метод | Путь | Назначение |
+| --- | --- | --- |
+| GET | `/` | страница интерфейса |
+| GET | `/healthz` | для HEALTHCHECK и балансировщиков |
+| GET | `/api/state` | цели, состояние мониторинга, лента событий |
+| GET | `/api/targets/{id}/history?failures=1` | история и сводка по цели |
+| GET | `/export.csv?target={id}` | выгрузка истории (без `target` — по всем) |
+| POST | `/api/targets` | создать цель |
+| POST | `/api/targets/{id}` | изменить |
+| POST | `/api/targets/{id}/delete` | удалить вместе с историей |
+| POST | `/api/targets/{id}/check` | внеочередная проверка |
+| POST | `/api/targets/{id}/toggle` | включить/выключить |
+| POST | `/api/monitoring` | `{"running": true|false}` |
+| POST | `/api/history/clear` | `{"target_id": id}` или `{"target_id": null}` |
+| POST | `/api/settings` | `{"retention_days": N}` |
 
 ## Как это устроено
 

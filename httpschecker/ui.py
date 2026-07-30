@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import queue
 import tkinter as tk
 import traceback
@@ -14,7 +13,6 @@ from typing import Optional
 from . import APP_NAME, __version__
 from .checker import normalize_url, redact_url, validate_url
 from .config import (
-    CERT_WARN_DAYS,
     DEFAULT_INTERVAL_SECONDS,
     DEFAULT_RETENTION_DAYS,
     DEFAULT_TIMEOUT_SECONDS,
@@ -22,58 +20,22 @@ from .config import (
     append_error_log,
 )
 from .db import Database
+from .export import write_history_csv
+from .formatting import (
+    _UNITS,
+    check_tag,
+    check_verdict,
+    format_cert,
+    format_countdown,
+    format_interval,
+    iso_to_local,
+    split_interval,
+    target_state,
+)
 from .models import CheckResult, Target
 from .scheduler import Scheduler
 
-_UNITS = [("секунд", 1), ("минут", 60), ("часов", 3600)]
 _HISTORY_LIMIT = 500
-
-
-def csv_safe(value: object) -> object:
-    """Обезвреживает ячейку, которую Excel мог бы принять за формулу.
-
-    Значение, начинающееся с =, +, -, @, таба или возврата каретки,
-    в Excel и LibreOffice исполняется при открытии файла.
-    """
-    if not isinstance(value, str) or not value:
-        return value
-    if value[0] in "=+-@\t\r":
-        return "'" + value
-    return value
-
-
-def format_interval(seconds: int) -> str:
-    if seconds % 3600 == 0 and seconds >= 3600:
-        return f"{seconds // 3600} ч"
-    if seconds % 60 == 0 and seconds >= 60:
-        return f"{seconds // 60} мин"
-    return f"{seconds} с"
-
-
-def format_countdown(seconds: Optional[float]) -> str:
-    if seconds is None:
-        return "—"
-    total = int(seconds)
-    if total >= 3600:
-        return f"{total // 3600:d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
-    return f"{total // 60:02d}:{total % 60:02d}"
-
-
-def iso_to_local(value: Optional[str]) -> str:
-    if not value:
-        return "—"
-    try:
-        return datetime.fromisoformat(value).astimezone().strftime("%d.%m.%Y %H:%M:%S")
-    except ValueError:
-        return value
-
-
-def split_interval(seconds: int) -> tuple[int, str]:
-    """Подбирает наиболее наглядную единицу измерения для интервала."""
-    for label, factor in reversed(_UNITS):
-        if factor > 1 and seconds >= factor and seconds % factor == 0:
-            return seconds // factor, label
-    return seconds, _UNITS[0][0]
 
 
 class TargetDialog(tk.Toplevel):
@@ -544,39 +506,13 @@ class App(tk.Tk):
         )
         if not path:
             return
-        rows = self.db.list_checks(
-            target_id=target.id if target else None, limit=1_000_000, only_failures=False
-        )
-        urls = {t.id: redact_url(t.url) for t in self.db.list_targets()}
         try:
             with open(path, "w", newline="", encoding="utf-8-sig") as fh:
-                writer = csv.writer(fh, delimiter=";")
-                writer.writerow(
-                    ["время (UTC)", "url", "успех", "код", "ответ, мс", "итоговый url",
-                     "ошибка", "сертификат до", "дней до истечения", "TLS проверялся"]
-                )
-                for row in rows:
-                    writer.writerow(
-                        [
-                            csv_safe(cell)
-                            for cell in (
-                                row.started_at,
-                                urls.get(row.target_id, ""),
-                                "да" if row.ok else "нет",
-                                row.status_code or "",
-                                row.response_ms or "",
-                                redact_url(row.final_url) or "",
-                                row.error or "",
-                                row.cert_expires_at or "",
-                                "" if row.cert_days_left is None else row.cert_days_left,
-                                {True: "да", False: "нет", None: "н/д"}[row.verify_tls],
-                            )
-                        ]
-                    )
+                exported = write_history_csv(self.db, fh, target.id if target else None)
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"Не удалось сохранить файл:\n{exc}", parent=self)
             return
-        self._set_status(f"Экспортировано записей: {len(rows)} → {Path(path).name}")
+        self._set_status(f"Экспортировано записей: {exported} → {Path(path).name}")
 
     def show_about(self) -> None:
         messagebox.showinfo(
@@ -601,18 +537,7 @@ class App(tk.Tk):
         self.tree_targets.delete(*self.tree_targets.get_children())
         targets = self.db.list_targets()
         for target in targets:
-            if not target.enabled:
-                state, tag = "выключен", "off"
-            elif target.last_ok is None:
-                state, tag = "нет данных", ""
-            elif target.last_ok:
-                # Успех без проверки сертификата — не то же самое, что успех с ней.
-                if target.last_verify_tls is False:
-                    state, tag = "доступен, TLS не проверен", "warn"
-                else:
-                    state, tag = "доступен", "ok"
-            else:
-                state, tag = "ошибка", "fail"
+            state, tag = target_state(target)
             countdown = self.scheduler.next_run_in(target.id) if target.enabled and target.id else None
             self.tree_targets.insert(
                 "",
@@ -644,30 +569,18 @@ class App(tk.Tk):
             return
         rows = self.db.list_checks(target_id, limit=_HISTORY_LIMIT, only_failures=self._only_failures.get())
         for row in rows:
-            days = row.cert_days_left
-            expires_on = iso_to_local(row.cert_expires_at)[:10]
-            if days is None:
-                cert = "—"
-            elif days < 0:
-                cert = f"истёк {expires_on} ({-days} дн. назад)"
-            else:
-                cert = f"{expires_on} ({days} дн.)"
+            cert = format_cert(row)
             info = row.error or (redact_url(row.final_url) or "")
             if row.verify_tls is False:
                 info = ("Подлинность сертификата не проверялась" + (f" · {info}" if info else ""))
-            if not row.ok:
-                tag = "fail"
-            elif row.verify_tls is False or (days is not None and days < CERT_WARN_DAYS):
-                tag = "warn"
-            else:
-                tag = "ok"
+            tag = check_tag(row)
             self.tree_history.insert(
                 "",
                 "end",
                 iid=str(row.id),
                 values=(
                     iso_to_local(row.started_at),
-                    "OK*" if row.ok and row.verify_tls is False else ("OK" if row.ok else "СБОЙ"),
+                    check_verdict(row),
                     row.status_code if row.status_code is not None else "—",
                     row.response_ms if row.response_ms is not None else "—",
                     cert,

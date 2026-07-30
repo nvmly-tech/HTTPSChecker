@@ -21,4 +21,4 @@ errors.log.old
 # Локальные настройки редакторов и инструментов
 .idea/
 .vscode/
-.claude/settings.local.json
+.claude/
