@@ -11,6 +11,7 @@ venv/
 
 # Секреты: токен бота
 .env
+secrets/
 
 *.db
 *.db-wal

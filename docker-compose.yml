@@ -21,6 +21,12 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       TELEGRAM_FAIL_THRESHOLD: ${TELEGRAM_FAIL_THRESHOLD:-2}
       TELEGRAM_REPEAT_MINUTES: ${TELEGRAM_REPEAT_MINUTES:-60}
+      # Вместо самого токена в окружении можно оставить путь к файлу — тогда
+      # в docker inspect попадёт только путь. Раскомментируйте вместе с
+      # блоками secrets ниже и положите токен в secrets/telegram_token:
+      # TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_token
+    # secrets:
+    #   - telegram_token
     # Служба только исходящие соединения и открывает — записывать ей некуда.
     read_only: true
     tmpfs:
@@ -32,3 +38,7 @@ services:
 
 volumes:
   httpschecker-data:
+
+# secrets:
+#   telegram_token:
+#     file: ./secrets/telegram_token

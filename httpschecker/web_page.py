@@ -388,7 +388,8 @@ $("editor-save").onclick = async () => {
 
 function tgStatusText(tg) {
   if (!tg.configured) return "Не настроено: нужны токен и chat_id.";
-  const src = (k) => (k === "env" ? "переменная окружения" : k === "настройки" ? "задано здесь" : "не задано");
+  const src = (k) => ({ env: "переменная окружения", "файл": "файл секрета",
+                        "настройки": "задано здесь" }[k] || "не задано");
   let text = `Токен: ${src(tg.token_source)} · chat_id: ${src(tg.chat_source)} · отправлено: ${tg.sent}`;
   if (tg.last_error) text += `\\nПоследняя ошибка: ${tg.last_error}`;
   return text;
