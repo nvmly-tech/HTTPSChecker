@@ -34,7 +34,7 @@ from .formatting import check_tag, check_verdict, format_cert, format_interval, 
 from .models import CheckResult, Target
 from .notifications import TelegramNotifier
 from .scheduler import Scheduler
-from .web_page import PAGE
+from .web_page import DATA_CSP, PAGE, PAGE_CSP
 
 _HISTORY_LIMIT = 500
 _MAX_BODY_BYTES = 64 * 1024
@@ -332,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---------------------------------------------------------------- страницы
 
     def _page(self) -> None:
-        self._send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        self._send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8", csp=PAGE_CSP)
 
     def _healthz(self) -> None:
         self._send_json({"ok": True, "monitoring": self.app.scheduler.running})
@@ -497,17 +497,17 @@ class Handler(BaseHTTPRequestHandler):
         content_type: str,
         status: int = HTTPStatus.OK,
         extra: Optional[dict[str, str]] = None,
+        csp: Optional[str] = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         # Страница целиком локальная: запрещаем ей тянуть что-либо извне.
+        # Встроенные стили и скрипт разрешены не оптом ('unsafe-inline'),
+        # а по хешам — чужой скрипт на странице выполнить не удастся.
         # frame-ancestors — против кликджекинга: интерфейс без аутентификации,
         # встроенный в прозрачный iframe, кликается вслепую.
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
-        )
+        self.send_header("Content-Security-Policy", csp or DATA_CSP)
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")

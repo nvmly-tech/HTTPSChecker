@@ -3,7 +3,16 @@
 Держим её отдельным модулем, чтобы не мешать разметку с логикой в web.py.
 Ни одного внешнего ресурса: стили и скрипт встроены, шрифты системные —
 страница работает в изолированном контейнере и в сети без интернета.
+
+Политика безопасности собирается здесь же, по хешам встроенных блоков:
+разметка и правило всегда меняются вместе, и разойтись они не могут.
 """
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
 
 PAGE = """<!doctype html>
 <html lang="ru">
@@ -81,6 +90,11 @@ PAGE = """<!doctype html>
   .checks { display: grid; gap: 7px; }
   .checks label { grid-template-columns: auto 1fr; align-items: center; gap: 8px; }
   .row-end { display: flex; gap: 8px; justify-content: flex-end; }
+  /* Заменяют inline-атрибуты style=: с ними пришлось бы разрешить
+     'unsafe-inline' в политике безопасности. */
+  label.inline { grid-auto-flow: column; align-items: center; gap: 6px; }
+  .card h2 { margin: 0; font-size: 15px; }
+  .note { margin: 0; font-size: 13px; }
   #toast {
     position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
     background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
@@ -125,7 +139,7 @@ PAGE = """<!doctype html>
       <h2>История проверок</h2>
       <span id="stats" class="muted"></span>
       <div class="spacer"></div>
-      <label style="grid-auto-flow: column; align-items: center; gap: 6px;">
+      <label class="inline">
         <input type="checkbox" id="failures"> только ошибки
       </label>
       <a id="export" class="btn" href="/export.csv">Экспорт CSV</a>
@@ -144,7 +158,7 @@ PAGE = """<!doctype html>
 </main>
 
 <dialog id="editor"><form class="card" method="dialog">
-  <h2 id="editor-title" style="margin:0;font-size:15px;">Новый адрес</h2>
+  <h2 id="editor-title">Новый адрес</h2>
   <label>URL<input type="text" id="f-url" placeholder="https://example.com" required></label>
   <div class="grid2">
     <label>Интервал, секунд<input type="number" id="f-interval" min="5" value="300"></label>
@@ -166,8 +180,8 @@ PAGE = """<!doctype html>
 </form></dialog>
 
 <dialog id="tg"><form class="card" method="dialog">
-  <h2 style="margin:0;font-size:15px;">Уведомления в Telegram</h2>
-  <p class="muted" style="margin:0;font-size:13px;">
+  <h2>Уведомления в Telegram</h2>
+  <p class="muted note">
     Сообщение приходит, когда цель перестала отвечать заданное число раз подряд,
     и когда она снова доступна. Токен получают у @BotFather.
   </p>
@@ -183,7 +197,7 @@ PAGE = """<!doctype html>
   <div class="checks">
     <label><input type="checkbox" id="tg-enabled"> Уведомления включены</label>
   </div>
-  <p id="tg-status" class="muted" style="margin:0;font-size:13px;"></p>
+  <p id="tg-status" class="muted note"></p>
   <div class="row-end">
     <button type="button" id="tg-reset">Сбросить к переменным окружения</button>
     <button type="button" id="tg-test">Проверить связь</button>
@@ -455,3 +469,36 @@ setInterval(refresh, 3000);
 </body>
 </html>
 """
+
+
+def _hash(content: str) -> str:
+    """Хеш содержимого встроенного блока в формате, который понимает браузер."""
+    digest = hashlib.sha256(content.encode("utf-8")).digest()
+    return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+
+
+def _block(tag: str) -> str:
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", PAGE, re.S)
+    if match is None:  # pragma: no cover — страница собирается здесь же
+        raise RuntimeError(f"на странице нет блока <{tag}>")
+    return match.group(1)
+
+
+# Политика для страницы. Вместо 'unsafe-inline' — хеши конкретных блоков:
+# если на страницу когда-нибудь просочится чужой скрипт, выполнить его
+# браузер откажется. Inline-атрибутов style= в разметке нет намеренно —
+# они потребовали бы вернуть 'unsafe-inline' обратно.
+PAGE_CSP = "; ".join(
+    (
+        "default-src 'none'",
+        f"script-src {_hash(_block('script'))}",
+        f"style-src {_hash(_block('style'))}",
+        "connect-src 'self'",   # fetch к своему же API
+        "form-action 'self'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+    )
+)
+
+# Для JSON и CSV не нужен вообще ни один источник.
+DATA_CSP = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
