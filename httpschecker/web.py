@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import sys
 import threading
 import traceback
 from collections import deque
@@ -22,7 +23,10 @@ from urllib.parse import parse_qs, urlparse
 from . import APP_NAME, __version__
 from .checker import normalize_url, redact_url, validate_url
 from .config import (
+    CONNECTION_TIMEOUT_SECONDS,
     DEFAULT_RETENTION_DAYS,
+    LISTEN_BACKLOG,
+    MAX_CONNECTIONS,
     MAX_RETENTION_DAYS,
     MIN_INTERVAL_SECONDS,
     allowed_hosts,
@@ -253,6 +257,9 @@ def _as_float(value: Any, label: str) -> float:
 class Handler(BaseHTTPRequestHandler):
     server_version = f"{APP_NAME}/{__version__}"
     protocol_version = "HTTP/1.1"
+    # Соединение живёт с keep-alive, поэтому без таймаута молчащий клиент
+    # держал бы свой поток занятым до перезапуска службы.
+    timeout = CONNECTION_TIMEOUT_SECONDS
 
     @property
     def app(self) -> WebApp:
@@ -320,6 +327,11 @@ class Handler(BaseHTTPRequestHandler):
                 handler(*match.groups())
             except ApiError as exc:
                 self._send_json({"error": str(exc)}, status=exc.status)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                # Клиент отсоединился, не дождавшись ответа: отвечать некому,
+                # и записывать в журнал нечего — это рядовое событие, а при
+                # потоке соединений трассировки забили бы весь журнал.
+                self.close_connection = True
             except Exception:  # noqa: BLE001 — служба не должна падать от одного запроса
                 log = append_error_log(traceback.format_exc())
                 self._send_json(
@@ -335,7 +347,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8", csp=PAGE_CSP)
 
     def _healthz(self) -> None:
-        self._send_json({"ok": True, "monitoring": self.app.scheduler.running})
+        self._send_json(
+            {
+                "ok": True,
+                "monitoring": self.app.scheduler.running,
+                "connections_refused": getattr(self.server, "refused", 0),
+            }
+        )
 
     def _state(self) -> None:
         self._send_json(self.app.state_json())
@@ -524,9 +542,82 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} {fmt % args}", flush=True)
 
 
-def build_server(db: Database, bind: str, port: int) -> tuple[ThreadingHTTPServer, WebApp]:
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """Сервер с потолком по числу одновременных соединений.
+
+    ThreadingHTTPServer заводит поток на каждое подключение и ничем их не
+    ограничивает. Служба слушает только петлю, но сорвавшийся скрипт на этой
+    же машине способен открыть тысячи соединений — и она ляжет раньше, чем
+    успеет ответить. Сверх предела отвечаем 503 и закрываем: явный отказ
+    понятнее молчаливого зависания.
+    """
+
+    daemon_threads = True
+    max_connections = MAX_CONNECTIONS
+    request_queue_size = LISTEN_BACKLOG
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.Semaphore(self.max_connections)
+        self._refused_lock = threading.Lock()
+        self.refused = 0
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            self._refuse(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            # Поток не запустился — место нужно вернуть, иначе оно утечёт.
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address) -> None:
+        """Оборванное соединение — не событие, traceback ради него не пишем.
+
+        По умолчанию socketserver печатает полную трассировку на каждый такой
+        случай; при потоке соединений это само по себе забивает журнал.
+        """
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            return
+        log = append_error_log(traceback.format_exc())
+        print(f"Ошибка при обработке соединения, подробности в журнале: {log}", flush=True)
+
+    def _refuse(self, request) -> None:
+        with self._refused_lock:
+            self.refused += 1
+            first = self.refused == 1
+        if first:
+            print(
+                f"Достигнут предел одновременных соединений ({self.max_connections}), "
+                "лишние отклоняются с кодом 503",
+                flush=True,
+            )
+        body = json.dumps({"error": "Слишком много соединений"}, ensure_ascii=False).encode("utf-8")
+        head = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        try:
+            request.sendall(head + body)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+
+def build_server(db: Database, bind: str, port: int) -> tuple[BoundedHTTPServer, WebApp]:
     app = WebApp(db)
-    server = ThreadingHTTPServer((bind, port), Handler)
-    server.daemon_threads = True
+    server = BoundedHTTPServer((bind, port), Handler)
     server.app = app  # type: ignore[attr-defined]
     return server, app
