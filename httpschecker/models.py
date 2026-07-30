@@ -41,6 +41,21 @@ class Target:
     last_verify_tls: Optional[bool] = None
 
 
+@dataclass(frozen=True)
+class NotifyState:
+    """Что уже сообщено по цели — чтобы не слать одно и то же повторно.
+
+    Хранится в базе, а не в памяти: перезапуск службы во время аварии иначе
+    порождал бы второе уведомление о том же сбое.
+    """
+
+    target_id: int
+    state: str = "ok"                     # 'ok' | 'down'
+    failures: int = 0                     # неудач подряд
+    since: Optional[str] = None           # когда перешли в текущее состояние
+    last_notified: Optional[str] = None   # когда последний раз отправляли
+
+
 @dataclass
 class CheckResult:
     """Результат одной проверки — строка истории."""

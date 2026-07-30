@@ -12,8 +12,15 @@ services:
       # История переживает пересоздание контейнера.
       - httpschecker-data:/data
     environment:
-      # Часовой пояс влияет только на журнал; время на странице форматирует браузер.
+      # Часовой пояс: влияет на время в уведомлениях Telegram и в журнале.
+      # Время на странице форматирует браузер, ему TZ не нужен.
       TZ: ${TZ:-UTC}
+      # Уведомления. Значения берутся из файла .env рядом с этим (см. .env.example);
+      # без них служба работает как раньше, просто молча.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_FAIL_THRESHOLD: ${TELEGRAM_FAIL_THRESHOLD:-2}
+      TELEGRAM_REPEAT_MINUTES: ${TELEGRAM_REPEAT_MINUTES:-60}
     # Служба только исходящие соединения и открывает — записывать ей некуда.
     read_only: true
     tmpfs:

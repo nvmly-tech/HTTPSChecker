@@ -23,9 +23,18 @@ _TICK_SECONDS = 1.0
 
 
 class Scheduler:
-    def __init__(self, db: Database, on_result: ResultCallback, max_workers: int = MAX_WORKERS):
+    def __init__(
+        self,
+        db: Database,
+        on_result: ResultCallback,
+        max_workers: int = MAX_WORKERS,
+        notifier: Optional[object] = None,
+    ):
         self._db = db
         self._on_result = on_result
+        # Уведомитель подключается здесь, а не в веб-слое: через _run_check
+        # проходит любой результат, включая запущенный кнопкой «проверить».
+        self._notifier = notifier
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="check")
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -127,6 +136,11 @@ class Scheduler:
                 self._db.add_check(result)
             except Exception:  # noqa: BLE001 — не теряем результат из-за проблем с БД
                 pass
+            if self._notifier is not None:
+                try:
+                    self._notifier.handle(target, result)
+                except Exception:  # noqa: BLE001 — уведомления не должны ломать проверки
+                    pass
             try:
                 self._on_result(target, result)
             except Exception:  # noqa: BLE001

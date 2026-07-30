@@ -15,9 +15,9 @@ from typing import Any, Optional
 
 from .checker import redact_url
 from .config import MAX_ERROR_CHARS, MAX_URL_CHARS
-from .models import CheckResult, Target, utc_now_iso
+from .models import CheckResult, NotifyState, Target, utc_now_iso
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (
@@ -57,6 +57,15 @@ CREATE INDEX IF NOT EXISTS idx_checks_target_time
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+-- Состояние уведомлений по каждой цели: о чём уже сообщено.
+CREATE TABLE IF NOT EXISTS notify_state (
+    target_id     INTEGER PRIMARY KEY REFERENCES targets(id) ON DELETE CASCADE,
+    state         TEXT    NOT NULL DEFAULT 'ok',
+    failures      INTEGER NOT NULL DEFAULT 0,
+    since         TEXT,
+    last_notified TEXT
 );
 """
 
@@ -257,6 +266,7 @@ class Database:
     def delete_target(self, target_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM checks WHERE target_id = ?", (target_id,))
+            self._conn.execute("DELETE FROM notify_state WHERE target_id = ?", (target_id,))
             self._conn.execute("DELETE FROM targets WHERE id = ?", (target_id,))
             self._conn.commit()
 
@@ -346,6 +356,38 @@ class Database:
             cur = self._conn.execute("DELETE FROM checks WHERE started_at < ?", (cutoff,))
             self._conn.commit()
             return cur.rowcount
+
+    # -------------------------------------------------------- состояние уведомлений
+
+    def get_notify_state(self, target_id: int) -> NotifyState:
+        """Возвращает сохранённое состояние или исходное «всё в порядке»."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM notify_state WHERE target_id = ?", (target_id,)
+            ).fetchone()
+        if row is None:
+            return NotifyState(target_id=target_id)
+        return NotifyState(
+            target_id=row["target_id"],
+            state=row["state"],
+            failures=row["failures"],
+            since=row["since"],
+            last_notified=row["last_notified"],
+        )
+
+    def set_notify_state(self, state: NotifyState) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO notify_state (target_id, state, failures, since, last_notified)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(target_id) DO UPDATE SET
+                       state = excluded.state,
+                       failures = excluded.failures,
+                       since = excluded.since,
+                       last_notified = excluded.last_notified""",
+                (state.target_id, state.state, state.failures, state.since, state.last_notified),
+            )
+            self._conn.commit()
 
     # --------------------------------------------------------------- settings
 

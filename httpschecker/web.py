@@ -31,6 +31,7 @@ from .db import Database
 from .export import write_history_csv
 from .formatting import check_tag, check_verdict, format_cert, format_interval, target_state
 from .models import CheckResult, Target
+from .notifications import TelegramNotifier
 from .scheduler import Scheduler
 from .web_page import PAGE
 
@@ -55,9 +56,11 @@ class WebApp:
 
     def __init__(self, db: Database):
         self.db = db
-        self.scheduler = Scheduler(db, on_result=self._on_result)
+        self.notifier = TelegramNotifier(db)
+        self.scheduler = Scheduler(db, on_result=self._on_result, notifier=self.notifier)
         self._events: deque[dict[str, Any]] = deque(maxlen=30)
         self._lock = threading.Lock()
+        self.notifier.start()
 
     def _on_result(self, target: Target, result: CheckResult) -> None:
         with self._lock:
@@ -78,6 +81,7 @@ class WebApp:
 
     def close(self) -> None:
         self.scheduler.shutdown()
+        self.notifier.stop()
         self.db.close()
 
     # ------------------------------------------------------------------ данные
@@ -131,6 +135,24 @@ class WebApp:
             "retention_days": int(self.db.get_setting("retention_days", str(DEFAULT_RETENTION_DAYS)) or 0),
             "targets": targets,
             "events": self.events(),
+            "telegram": self.telegram_json(),
+        }
+
+    def telegram_json(self) -> dict[str, Any]:
+        """Состояние уведомлений. Токен не отдаётся — только признак «задан»."""
+        config = self.notifier.config()
+        return {
+            "configured": config.configured,
+            "active": config.active,
+            "enabled": config.enabled,
+            "token_set": bool(config.token),
+            "token_source": config.token_source,
+            "chat_id": config.chat_id,
+            "chat_source": config.chat_source,
+            "threshold": config.threshold,
+            "repeat_minutes": config.repeat_minutes,
+            "sent": self.notifier.sent_count,
+            "last_error": self.notifier.last_error,
         }
 
     def history_json(self, target_id: int, only_failures: bool) -> dict[str, Any]:
@@ -249,6 +271,8 @@ class Handler(BaseHTTPRequestHandler):
                 (r"^/api/monitoring$", self._monitoring),
                 (r"^/api/history/clear$", self._clear_history),
                 (r"^/api/settings$", self._settings),
+                (r"^/api/telegram$", self._telegram_settings),
+                (r"^/api/telegram/test$", self._telegram_test),
             ],
             guard=True,
         )
@@ -366,6 +390,54 @@ class Handler(BaseHTTPRequestHandler):
         self.app.db.set_setting("retention_days", str(days))
         removed = self.app.db.purge_old_checks(days)
         self._send_json({"retention_days": days, "removed": removed})
+
+    def _telegram_settings(self) -> None:
+        payload = self._json_body()
+        db = self.app.db
+
+        if payload.get("reset"):
+            # Сброс переопределений — возвращаемся к переменным окружения.
+            for key in ("telegram_token", "telegram_chat_id"):
+                db.set_setting(key, "")
+            self._send_json(self.app.telegram_json())
+            return
+
+        # Пустое поле токена означает «оставить как есть»: интерфейс его
+        # не показывает, и стирать секрет молчаливой отправкой формы нельзя.
+        token = str(payload.get("token", "")).strip()
+        if token:
+            db.set_setting("telegram_token", token)
+
+        if "chat_id" in payload:
+            db.set_setting("telegram_chat_id", str(payload["chat_id"]).strip())
+
+        if "threshold" in payload:
+            threshold = _as_int(payload["threshold"], "Порог")
+            if not 1 <= threshold <= 100:
+                raise ApiError("Порог — от 1 до 100 неудач подряд")
+            db.set_setting("telegram_threshold", str(threshold))
+
+        if "repeat_minutes" in payload:
+            repeat = _as_int(payload["repeat_minutes"], "Интервал напоминаний")
+            if not 0 <= repeat <= 10080:
+                raise ApiError("Интервал напоминаний — от 0 до 10080 минут (неделя)")
+            db.set_setting("telegram_repeat_minutes", str(repeat))
+
+        if "enabled" in payload:
+            db.set_setting("telegram_enabled", "1" if payload["enabled"] else "0")
+
+        self._send_json(self.app.telegram_json())
+
+    def _telegram_test(self) -> None:
+        config = self.app.notifier.config()
+        if not config.configured:
+            raise ApiError("Сначала укажите токен и chat_id")
+        error = self.app.notifier.send_now(
+            f"✅ {APP_NAME} {__version__}: проверка связи. Уведомления настроены."
+        )
+        if error:
+            raise ApiError(f"Не отправилось: {error}", HTTPStatus.BAD_GATEWAY)
+        self._send_json({"sent": True})
 
     # ----------------------------------------------------------------- утилиты
 

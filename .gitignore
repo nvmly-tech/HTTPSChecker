@@ -18,6 +18,9 @@ dist/
 errors.log
 errors.log.old
 
+# Секреты: токен бота
+.env
+
 # Локальные настройки редакторов и инструментов
 .idea/
 .vscode/

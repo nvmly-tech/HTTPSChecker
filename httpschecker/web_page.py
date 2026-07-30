@@ -94,8 +94,10 @@ PAGE = """<!doctype html>
   <h1>HTTPSChecker</h1>
   <button id="monitor" class="primary">…</button>
   <span id="monitor-state" class="pill muted">…</span>
+  <span id="telegram-state" class="pill muted" title="Уведомления в Telegram"></span>
   <div class="spacer"></div>
   <button id="add">Добавить адрес</button>
+  <button id="telegram">Уведомления</button>
   <button id="settings">Настройки</button>
 </header>
 
@@ -160,6 +162,33 @@ PAGE = """<!doctype html>
   <div class="row-end">
     <button type="button" id="editor-cancel">Отмена</button>
     <button type="button" id="editor-save" class="primary">Сохранить</button>
+  </div>
+</form></dialog>
+
+<dialog id="tg"><form class="card" method="dialog">
+  <h2 style="margin:0;font-size:15px;">Уведомления в Telegram</h2>
+  <p class="muted" style="margin:0;font-size:13px;">
+    Сообщение приходит, когда цель перестала отвечать заданное число раз подряд,
+    и когда она снова доступна. Токен получают у @BotFather.
+  </p>
+  <label>Токен бота
+    <input type="password" id="tg-token" placeholder="оставьте пустым, чтобы не менять" autocomplete="off">
+  </label>
+  <label>chat_id<input type="text" id="tg-chat" placeholder="123456789"></label>
+  <div class="grid2">
+    <label>Порог, неудач подряд<input type="number" id="tg-threshold" min="1" max="100"></label>
+    <label>Напоминать раз в, минут <span class="muted">(0 — не напоминать)</span>
+      <input type="number" id="tg-repeat" min="0" max="10080"></label>
+  </div>
+  <div class="checks">
+    <label><input type="checkbox" id="tg-enabled"> Уведомления включены</label>
+  </div>
+  <p id="tg-status" class="muted" style="margin:0;font-size:13px;"></p>
+  <div class="row-end">
+    <button type="button" id="tg-reset">Сбросить к переменным окружения</button>
+    <button type="button" id="tg-test">Проверить связь</button>
+    <button type="button" id="tg-cancel">Закрыть</button>
+    <button type="button" id="tg-save" class="primary">Сохранить</button>
   </div>
 </form></dialog>
 
@@ -260,6 +289,18 @@ function renderHistory(data) {
     : "";
 }
 
+let telegram = null;
+
+function renderTelegram(tg) {
+  telegram = tg;
+  const el = $("telegram-state");
+  if (!tg.configured) { el.textContent = "уведомления не настроены"; el.className = "pill muted"; return; }
+  if (tg.last_error) { el.textContent = "уведомления: ошибка отправки"; el.className = "pill fail"; return; }
+  if (!tg.enabled) { el.textContent = "уведомления выключены"; el.className = "pill warn"; return; }
+  el.textContent = "уведомления включены" + (tg.sent ? ` · отправлено ${tg.sent}` : "");
+  el.className = "pill ok";
+}
+
 function select(id) {
   selected = id;
   $("export").href = "/export.csv?target=" + id;
@@ -273,6 +314,7 @@ async function refresh() {
     $("monitor").textContent = state.monitoring ? "Остановить мониторинг" : "Запустить мониторинг";
     $("monitor-state").textContent = state.monitoring ? "работает" : "остановлен";
     $("monitor-state").className = "pill " + (state.monitoring ? "ok" : "muted");
+    renderTelegram(state.telegram);
     if (selected !== null && !state.targets.some((t) => t.id === selected)) selected = null;
     if (selected === null && state.targets.length) selected = state.targets[0].id;
     $("export").href = selected === null ? "/export.csv" : "/export.csv?target=" + selected;
@@ -328,6 +370,62 @@ $("editor-save").onclick = async () => {
     toast(editing === null ? "Адрес добавлен" : "Изменения сохранены");
     await refresh();
   } catch (e) { toast(e.message, true); }
+};
+
+function tgStatusText(tg) {
+  if (!tg.configured) return "Не настроено: нужны токен и chat_id.";
+  const src = (k) => (k === "env" ? "переменная окружения" : k === "настройки" ? "задано здесь" : "не задано");
+  let text = `Токен: ${src(tg.token_source)} · chat_id: ${src(tg.chat_source)} · отправлено: ${tg.sent}`;
+  if (tg.last_error) text += `\\nПоследняя ошибка: ${tg.last_error}`;
+  return text;
+}
+
+async function openTelegram() {
+  const tg = telegram || (await api("/api/state")).telegram;
+  $("tg-token").value = "";
+  $("tg-token").placeholder = tg.token_set
+    ? "задан — оставьте пустым, чтобы не менять" : "укажите токен от @BotFather";
+  $("tg-chat").value = tg.chat_id || "";
+  $("tg-threshold").value = tg.threshold;
+  $("tg-repeat").value = tg.repeat_minutes;
+  $("tg-enabled").checked = tg.enabled;
+  $("tg-status").textContent = tgStatusText(tg);
+  $("tg").showModal();
+}
+
+async function saveTelegram(extra) {
+  const payload = Object.assign({
+    token: $("tg-token").value,
+    chat_id: $("tg-chat").value,
+    threshold: $("tg-threshold").value,
+    repeat_minutes: $("tg-repeat").value,
+    enabled: $("tg-enabled").checked,
+  }, extra || {});
+  const tg = await api("/api/telegram", payload);
+  telegram = tg;
+  $("tg-token").value = "";
+  $("tg-status").textContent = tgStatusText(tg);
+  renderTelegram(tg);
+  return tg;
+}
+
+$("telegram").onclick = () => openTelegram().catch((e) => toast(e.message, true));
+$("tg-cancel").onclick = () => $("tg").close();
+$("tg-save").onclick = async () => {
+  try { await saveTelegram(); toast("Настройки уведомлений сохранены"); }
+  catch (e) { toast(e.message, true); }
+};
+$("tg-reset").onclick = async () => {
+  if (!confirm("Убрать токен и chat_id, заданные здесь, и вернуться к переменным окружения?")) return;
+  try { await saveTelegram({ reset: true }); await openTelegram(); toast("Переопределения сброшены"); }
+  catch (e) { toast(e.message, true); }
+};
+$("tg-test").onclick = async () => {
+  try {
+    await saveTelegram();
+    await api("/api/telegram/test", {});
+    toast("Тестовое сообщение отправлено");
+  } catch (e) { toast(e.message, true); $("tg-status").textContent = e.message; }
 };
 
 $("add").onclick = () => openEditor(null);

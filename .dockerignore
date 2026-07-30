@@ -9,6 +9,9 @@ __pycache__/
 .venv/
 venv/
 
+# Секреты: токен бота
+.env
+
 *.db
 *.db-wal
 *.db-shm
