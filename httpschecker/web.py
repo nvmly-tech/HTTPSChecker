@@ -542,6 +542,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ApiError("Тело запроса не является корректным JSON") from None
+        except RecursionError:
+            # Тысячи вложенных скобок упирают разбор в предел рекурсии.
+            # Это негодный ввод, а не сбой службы: без отдельной ветки он
+            # уходил бы в обобщённый обработчик, отвечал 500 и на каждый
+            # такой запрос писал в журнал полную трассировку.
+            raise ApiError("Слишком глубокая вложенность в JSON") from None
         if not isinstance(payload, dict):
             raise ApiError("Ожидался объект JSON")
         return payload

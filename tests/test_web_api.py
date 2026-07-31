@@ -142,6 +142,26 @@ try:
         assert e.code == 500 and "журнале" in msg
         assert "Traceback" not in msg and ".py" not in msg, "внутренности наружу не показываем"
 
+    print("-- глубоко вложенный JSON: отказ, а не трассировка в журнале --")
+    from httpschecker.config import log_path
+    before = log_path().read_text(encoding="utf-8") if log_path().exists() else ""
+    bomb = ('{"format":1,"targets":' + "[" * 100000 + "]" * 100000 + "}").encode()
+    for attempt in range(3):
+        req = urllib.request.Request(BASE + "/api/import", data=bomb, method="POST",
+                                     headers={"X-HTTPSChecker": "1", "Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=15)
+            raise AssertionError("бомба принята")
+        except urllib.error.HTTPError as e:
+            msg = json.loads(e.read())["error"]
+            if attempt == 0:
+                print(f"  {e.code} {msg}")
+            assert e.code == 400, f"ожидался отказ клиенту, пришло {e.code}"
+    after = log_path().read_text(encoding="utf-8") if log_path().exists() else ""
+    print(f"  журнал вырос на {len(after) - len(before)} байт после трёх попыток")
+    assert len(after) == len(before), "негодный ввод не должен писать трассировки"
+    assert json.loads(urllib.request.urlopen(BASE + "/healthz", timeout=5).read())["ok"]
+
     print("-- выгрузка CSV --")
     st, csv_bytes = call(f"/export.csv?target={tid}", raw=True)
     head = csv_bytes.decode("utf-8-sig").splitlines()[0]
