@@ -91,6 +91,7 @@ PAGE = """<!doctype html>
   .checks { display: grid; gap: 7px; }
   .checks label { grid-template-columns: auto 1fr; align-items: center; gap: 8px; }
   .row-end { display: flex; gap: 8px; justify-content: flex-end; }
+  .row-start { display: flex; gap: 8px; align-items: center; }
   /* Заменяют inline-атрибуты style=: с ними пришлось бы разрешить
      'unsafe-inline' в политике безопасности. */
   label.inline { grid-auto-flow: column; align-items: center; gap: 6px; }
@@ -113,6 +114,7 @@ PAGE = """<!doctype html>
   <div class="spacer"></div>
   <button id="add">Добавить адрес</button>
   <button id="telegram">Уведомления</button>
+  <button id="transfer">Перенос</button>
   <button id="settings">Настройки</button>
 </header>
 
@@ -204,6 +206,31 @@ PAGE = """<!doctype html>
     <button type="button" id="tg-test">Проверить связь</button>
     <button type="button" id="tg-cancel">Закрыть</button>
     <button type="button" id="tg-save" class="primary">Сохранить</button>
+  </div>
+</form></dialog>
+
+<dialog id="tr"><form class="card" method="dialog">
+  <h2>Перенос настроек и адресов</h2>
+  <p class="muted note">
+    В файл попадают проверяемые адреса и настройки, но не история проверок
+    (для неё есть «Экспорт CSV») и не токен бота — его задают отдельно.
+  </p>
+  <div class="row-start">
+    <a class="btn" href="/export.json" download>Скачать файл</a>
+    <button type="button" id="tr-pick">Загрузить файл…</button>
+    <input type="file" id="tr-file" accept="application/json,.json" hidden>
+  </div>
+  <div class="checks">
+    <label><input type="checkbox" id="tr-replace"> Заменить список целиком</label>
+  </div>
+  <p class="muted note" id="tr-hint">
+    По умолчанию совпавшие по адресу цели обновляются, новые добавляются,
+    остальные не трогаются. С заменой цели, которых нет в файле, будут удалены
+    вместе со всей их историей.
+  </p>
+  <p id="tr-status" class="muted note"></p>
+  <div class="row-end">
+    <button type="button" id="tr-close">Закрыть</button>
   </div>
 </form></dialog>
 
@@ -442,6 +469,40 @@ $("tg-test").onclick = async () => {
     await api("/api/telegram/test", {});
     toast("Тестовое сообщение отправлено");
   } catch (e) { toast(e.message, true); $("tg-status").textContent = e.message; }
+};
+
+$("transfer").onclick = () => {
+  $("tr-replace").checked = false;
+  $("tr-status").textContent = "";
+  $("tr").showModal();
+};
+$("tr-close").onclick = () => $("tr").close();
+$("tr-pick").onclick = () => $("tr-file").click();
+$("tr-file").onchange = async () => {
+  const file = $("tr-file").files[0];
+  if (!file) return;
+  const replace = $("tr-replace").checked;
+  if (replace && !confirm("Заменить список целиком?\\n\\nЦели, которых нет в файле, " +
+                          "будут удалены вместе со всей их историей.")) {
+    $("tr-file").value = ""; return;
+  }
+  try {
+    const payload = JSON.parse(await file.text());
+    payload.replace = replace;
+    const r = await api("/api/import", payload);
+    const parts = [`добавлено ${r.added}`, `обновлено ${r.updated}`];
+    if (r.removed) parts.push(`удалено ${r.removed}`);
+    parts.push(`настроек ${r.settings}`);
+    $("tr-status").textContent = "Готово: " + parts.join(", ");
+    toast("Импорт выполнен: " + parts.join(", "));
+    await refresh();
+  } catch (e) {
+    const text = e instanceof SyntaxError ? "Это не файл JSON" : e.message;
+    $("tr-status").textContent = text;
+    toast(text, true);
+  } finally {
+    $("tr-file").value = "";   // иначе повторный выбор того же файла не сработает
+  }
 };
 
 $("add").onclick = () => openEditor(null);

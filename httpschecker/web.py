@@ -39,10 +39,14 @@ from .formatting import check_tag, check_verdict, format_cert, format_interval, 
 from .models import CheckResult, Target
 from .notifications import TelegramNotifier
 from .scheduler import Scheduler
+from .transfer import EXPORT_FILENAME, TransferError, export_bundle, import_bundle
 from .web_page import DATA_CSP, FAVICON, PAGE, PAGE_CSP
 
 _HISTORY_LIMIT = 500
 _MAX_BODY_BYTES = 64 * 1024
+# Импорт — единственный случай, когда тело законно большое: сотня адресов
+# не умещается в предел, рассчитанный на короткие формы.
+_MAX_IMPORT_BYTES = 1024 * 1024
 # Заголовок, который нельзя подделать простой формой с чужого сайта: браузер
 # потребует preflight-запрос и получит отказ. Дешёвая защита от CSRF, пока
 # у интерфейса нет собственной аутентификации.
@@ -277,6 +281,7 @@ class Handler(BaseHTTPRequestHandler):
                 (r"^/api/state$", self._state),
                 (r"^/api/targets/(\d+)/history$", self._history),
                 (r"^/export\.csv$", self._export),
+                (r"^/export\.json$", self._export_bundle),
             ]
         )
 
@@ -291,6 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                 (r"^/api/monitoring$", self._monitoring),
                 (r"^/api/history/clear$", self._clear_history),
                 (r"^/api/settings$", self._settings),
+                (r"^/api/import$", self._import),
                 (r"^/api/telegram$", self._telegram_settings),
                 (r"^/api/telegram/test$", self._telegram_test),
             ],
@@ -384,7 +390,35 @@ class Handler(BaseHTTPRequestHandler):
             extra={"Content-Disposition": 'attachment; filename="httpschecker_history.csv"'},
         )
 
+    def _export_bundle(self) -> None:
+        body = json.dumps(
+            export_bundle(self.app.db), ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        self._send_bytes(
+            body,
+            "application/json; charset=utf-8",
+            extra={"Content-Disposition": f'attachment; filename="{EXPORT_FILENAME}"'},
+        )
+
     # --------------------------------------------------------------- изменения
+
+    def _import(self) -> None:
+        # Свой предел: общий рассчитан на короткие формы, а список из сотни
+        # адресов легко перерастает 64 КБ.
+        payload = self._json_body(limit=_MAX_IMPORT_BYTES)
+        replace = bool(payload.pop("replace", False))
+        try:
+            summary = import_bundle(
+                self.app.db,
+                payload,
+                self.app.parse_target,
+                replace=replace,
+                on_change=self.app.scheduler.reschedule_now,
+                on_remove=self.app.scheduler.forget,
+            )
+        except TransferError as exc:
+            raise ApiError(str(exc)) from None
+        self._send_json(summary)
 
     def _create(self) -> None:
         target = self.app.parse_target(self._json_body())
@@ -495,12 +529,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----------------------------------------------------------------- утилиты
 
-    def _json_body(self) -> dict[str, Any]:
+    def _json_body(self, limit: int = _MAX_BODY_BYTES) -> dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise ApiError("Некорректный Content-Length") from None
-        if length > _MAX_BODY_BYTES:
+        if length > limit:
             raise ApiError("Слишком большой запрос", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         if length <= 0:
             return {}
