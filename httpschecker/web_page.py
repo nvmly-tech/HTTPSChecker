@@ -488,11 +488,26 @@ $("tr-file").onchange = async () => {
   }
   try {
     const payload = JSON.parse(await file.text());
+    // Файл мог прийти со стороны. Он способен разрешить цели ходить по
+    // редиректам во внутреннюю сеть и отключить проверку сертификата —
+    // спрашиваем до применения, а не сообщаем после.
+    const list = Array.isArray(payload.targets) ? payload.targets : [];
+    const priv = list.filter((t) => t && t.allow_private_redirects === true).length;
+    const noTls = list.filter((t) => t && t.verify_tls === false).length;
+    if (priv || noTls) {
+      const lines = ["В файле есть адреса с ослабленной защитой:", ""];
+      if (priv) lines.push(`• ${priv} — разрешены редиректы во внутреннюю сеть`);
+      if (noTls) lines.push(`• ${noTls} — отключена проверка TLS-сертификата`);
+      lines.push("", "Импортировать как есть?");
+      if (!confirm(lines.join("\\n"))) { $("tr-file").value = ""; return; }
+    }
     payload.replace = replace;
     const r = await api("/api/import", payload);
     const parts = [`добавлено ${r.added}`, `обновлено ${r.updated}`];
     if (r.removed) parts.push(`удалено ${r.removed}`);
     parts.push(`настроек ${r.settings}`);
+    if (r.private_redirects) parts.push(`с редиректами внутрь: ${r.private_redirects}`);
+    if (r.unverified_tls) parts.push(`без проверки TLS: ${r.unverified_tls}`);
     $("tr-status").textContent = "Готово: " + parts.join(", ");
     toast("Импорт выполнен: " + parts.join(", "));
     await refresh();

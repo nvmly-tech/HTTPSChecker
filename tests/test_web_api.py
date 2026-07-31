@@ -67,7 +67,10 @@ try:
     deadline = time.time() + 20
     while time.time() < deadline:
         st, state = call("/api/state")
-        if all(t["last_status_code"] for t in state["targets"]):
+        # Ждём и ленту событий тоже: планировщик пишет результат в базу
+        # раньше, чем тот доходит до ленты, и по одному признаку можно
+        # застать промежуточное состояние.
+        if all(t["last_status_code"] for t in state["targets"]) and state["events"]:
             break
         time.sleep(0.5)
     for t in state["targets"]:

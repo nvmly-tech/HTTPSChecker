@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 from . import APP_NAME, __version__
 from .checker import normalize_url, redact_url
 from .config import (
+    MAX_IMPORT_TARGETS,
     MAX_NOTIFY_THRESHOLD,
     MAX_REPEAT_MINUTES,
     MAX_RETENTION_DAYS,
@@ -106,6 +107,7 @@ def import_bundle(
     existing = {target.url: target for target in db.list_targets()}
     parsed: list[tuple[Optional[Target], Target]] = []
     seen: set[str] = set()
+    risky = {"private_redirects": 0, "unverified_tls": 0}
 
     for index, item in enumerate(raw_targets, start=1):
         if not isinstance(item, dict):
@@ -120,38 +122,59 @@ def import_bundle(
             raise TransferError(f"Адрес №{index}: {exc}") from None
         seen.add(target.url)
         parsed.append((current, target))
+        # Считаем цели с ослабленной защитой: файл мог прийти со стороны,
+        # и о таком нужно сказать вслух, а не применить молча.
+        if target.allow_private_redirects:
+            risky["private_redirects"] += 1
+        if not target.verify_tls:
+            risky["unverified_tls"] += 1
 
     settings = _parse_settings(raw_settings)
 
     added = updated = removed = 0
-    for current, target in parsed:
-        if current is None:
-            target_id = db.add_target(target)
-            added += 1
-        else:
-            db.update_target(target)
-            target_id = current.id
-            updated += 1
-        if on_change is not None and target_id is not None:
+    changed_ids: list[int] = []
+    removed_ids: list[int] = []
+
+    # Запись одной операцией: сбой на середине не оставит половину нового
+    # списка вперемешку со старым.
+    with db.transaction():
+        for current, target in parsed:
+            if current is None:
+                target_id = db.add_target(target)
+                added += 1
+            else:
+                db.update_target(target)
+                target_id = current.id
+                updated += 1
+            if target_id is not None:
+                changed_ids.append(target_id)
+
+        if replace:
+            for url, target in existing.items():
+                if url in seen or target.id is None:
+                    continue
+                db.delete_target(target.id)
+                removed_ids.append(target.id)
+                removed += 1
+
+        for key, value in settings.items():
+            db.set_setting(key, value)
+
+    # Планировщику сообщаем только после успешной фиксации: иначе при откате
+    # он остался бы с расписанием для целей, которых нет.
+    for target_id in changed_ids:
+        if on_change is not None:
             on_change(target_id)
-
-    if replace:
-        for url, target in existing.items():
-            if url in seen or target.id is None:
-                continue
-            if on_remove is not None:
-                on_remove(target.id)
-            db.delete_target(target.id)
-            removed += 1
-
-    for key, value in settings.items():
-        db.set_setting(key, value)
+    for target_id in removed_ids:
+        if on_remove is not None:
+            on_remove(target_id)
 
     return {
         "added": added,
         "updated": updated,
         "removed": removed,
         "settings": len(settings),
+        **risky,
     }
 
 
@@ -168,6 +191,11 @@ def _validate_shape(payload: Any) -> tuple[list, dict]:
     targets = payload.get("targets", [])
     if not isinstance(targets, list):
         raise TransferError("Поле targets должно быть списком")
+    if len(targets) > MAX_IMPORT_TARGETS:
+        raise TransferError(
+            f"В файле {len(targets)} адресов, за раз принимается не больше "
+            f"{MAX_IMPORT_TARGETS}: планировщик перебирает весь список каждую секунду"
+        )
 
     settings = payload.get("settings", {})
     if not isinstance(settings, dict):

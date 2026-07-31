@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -136,6 +137,7 @@ class Database:
     def __init__(self, path: Path | str):
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._tx_depth = 0   # >0 — идёт transaction(), промежуточные коммиты не нужны
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._restrict_permissions()
@@ -145,9 +147,35 @@ class Database:
             self._conn.executescript(_SCHEMA)
             self._migrate()
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            self._conn.commit()
+            self._commit()
         # Повторно: файлы WAL появляются только после включения журнала.
         self._restrict_permissions()
+
+    def _commit(self) -> None:
+        """Фиксирует изменения, если мы не внутри transaction()."""
+        if not self._tx_depth:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Несколько изменений одной операцией: либо всё, либо ничего.
+
+        Нужен там, где частично применённая правка хуже неприменённой —
+        например, при импорте списка целей: сбой на середине оставил бы
+        половину нового списка вперемешку со старым.
+        """
+        with self._lock:
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if not self._tx_depth:
+                    self._conn.rollback()
+                raise
+            self._tx_depth -= 1
+            if not self._tx_depth:
+                self._conn.commit()
 
     def _restrict_permissions(self) -> None:
         """Оставляет доступ к базе только владельцу.
@@ -229,7 +257,7 @@ class Database:
                     target.created_at or utc_now_iso(),
                 ),
             )
-            self._conn.commit()
+            self._commit()
             target.id = int(cur.lastrowid)
             return target.id
 
@@ -256,19 +284,19 @@ class Database:
                     target.id,
                 ),
             )
-            self._conn.commit()
+            self._commit()
 
     def set_enabled(self, target_id: int, enabled: bool) -> None:
         with self._lock:
             self._conn.execute("UPDATE targets SET enabled = ? WHERE id = ?", (int(enabled), target_id))
-            self._conn.commit()
+            self._commit()
 
     def delete_target(self, target_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM checks WHERE target_id = ?", (target_id,))
             self._conn.execute("DELETE FROM notify_state WHERE target_id = ?", (target_id,))
             self._conn.execute("DELETE FROM targets WHERE id = ?", (target_id,))
-            self._conn.commit()
+            self._commit()
 
     # ---------------------------------------------------------------- history
 
@@ -294,7 +322,7 @@ class Database:
                     None if result.verify_tls is None else int(result.verify_tls),
                 ),
             )
-            self._conn.commit()
+            self._commit()
             result.id = int(cur.lastrowid)
             return result.id
 
@@ -344,7 +372,7 @@ class Database:
                 cur = self._conn.execute("DELETE FROM checks")
             else:
                 cur = self._conn.execute("DELETE FROM checks WHERE target_id = ?", (target_id,))
-            self._conn.commit()
+            self._commit()
             return cur.rowcount
 
     def purge_old_checks(self, retention_days: int) -> int:
@@ -354,7 +382,7 @@ class Database:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat(timespec="seconds")
         with self._lock:
             cur = self._conn.execute("DELETE FROM checks WHERE started_at < ?", (cutoff,))
-            self._conn.commit()
+            self._commit()
             return cur.rowcount
 
     # -------------------------------------------------------- состояние уведомлений
@@ -387,7 +415,7 @@ class Database:
                        last_notified = excluded.last_notified""",
                 (state.target_id, state.state, state.failures, state.since, state.last_notified),
             )
-            self._conn.commit()
+            self._commit()
 
     # --------------------------------------------------------------- settings
 
@@ -403,4 +431,4 @@ class Database:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, str(value)),
             )
-            self._conn.commit()
+            self._commit()

@@ -4,6 +4,7 @@ from support import ROOT, clean_env, free_port, wait_until
 
 from httpschecker.db import Database
 from httpschecker.models import CheckResult, Target
+from httpschecker.config import MAX_IMPORT_TARGETS
 from httpschecker.transfer import EXPORT_FORMAT, TransferError, export_bundle, import_bundle
 from httpschecker.web import WebApp
 
@@ -50,7 +51,8 @@ print("\n=== 3. круговой перенос: все девять полей 
 dst, dst_app = fresh("dst.db")
 summary = import_bundle(dst, bundle, dst_app.parse_target)
 print(" ", summary)
-assert summary == {"added": 2, "updated": 0, "removed": 0, "settings": 3}
+assert summary["added"] == 2 and summary["updated"] == 0 and summary["settings"] == 3
+assert summary["private_redirects"] == 1 and summary["unverified_tls"] == 1, summary
 before = {t.url: t for t in src.list_targets()}
 after = {t.url: t for t in dst.list_targets()}
 fields = ("interval_seconds", "timeout_seconds", "method", "expected_status",
@@ -159,7 +161,48 @@ except TransferError as exc:
 for app in (src_app, dst_app, probe_app, legacy_app):
     app.close()
 
-print("\n=== 11. по HTTP на живой службе ===")
+print("\n=== 11. предел на число целей в одном файле ===")
+capped, cap_app = fresh("cap.db")
+ok = {"format": EXPORT_FORMAT, "settings": {}, "targets": [
+    {"url": f"https://h{i}.example", "interval_seconds": 300, "timeout_seconds": 5}
+    for i in range(MAX_IMPORT_TARGETS)]}
+assert import_bundle(capped, ok, cap_app.parse_target)["added"] == MAX_IMPORT_TARGETS
+too_many = dict(ok, targets=ok["targets"] + [
+    {"url": "https://one-more.example", "interval_seconds": 300, "timeout_seconds": 5}])
+try:
+    import_bundle(capped, too_many, cap_app.parse_target)
+    raise AssertionError("предел не сработал")
+except TransferError as exc:
+    print(" ", str(exc)[:88])
+    assert str(MAX_IMPORT_TARGETS) in str(exc)
+
+print("\n=== 12. сбой посреди записи откатывает импорт целиком ===")
+tx, tx_app = fresh("tx.db")
+tx.add_target(Target(url="https://was-here.example", interval_seconds=300, timeout_seconds=5))
+before_urls = [t.url for t in tx.list_targets()]
+real_add, calls = tx.add_target, {"n": 0}
+def flaky(target):
+    calls["n"] += 1
+    if calls["n"] == 3:
+        raise RuntimeError("сбой на третьей записи")
+    return real_add(target)
+five = {"format": EXPORT_FORMAT, "settings": {}, "targets": [
+    {"url": f"https://n{i}.example", "interval_seconds": 300, "timeout_seconds": 5} for i in range(5)]}
+for mode in (False, True):
+    tx.add_target, calls["n"] = flaky, 0
+    try:
+        import_bundle(tx, five, tx_app.parse_target, replace=mode)
+        raise AssertionError("сбой не всплыл")
+    except RuntimeError:
+        pass
+    tx.add_target = real_add
+    now = [t.url for t in tx.list_targets()]
+    print(f"  replace={str(mode):<5} -> в базе {now}")
+    assert now == before_urls, "часть импорта осталась применённой"
+for app in (cap_app, tx_app):
+    app.close()
+
+print("\n=== 13. по HTTP на живой службе ===")
 PORT = free_port()
 tmp = tempfile.mkdtemp()
 env = clean_env(HTTPSCHECKER_DB=os.path.join(tmp, "web.db"),
@@ -211,12 +254,13 @@ try:
     # не докажет, что для импорта поднят собственный.
     big = {"format": EXPORT_FORMAT, "settings": {}, "targets": [
         {"url": f"https://host{i}.example", "interval_seconds": 300, "timeout_seconds": 5}
-        for i in range(1000)]}
+        for i in range(MAX_IMPORT_TARGETS)]}
     size = len(json.dumps(big))
     assert size > 64 * 1024, f"тело всего {size} байт — общий предел бы не сработал"
     r, summary = call("/api/import", big)
-    print(f"  1000 адресов ({size // 1024} КБ, общий предел 64 КБ):", summary["added"], "добавлено")
-    assert summary["added"] == 1000, "большой список не прошёл — предел тела слишком мал"
+    print(f"  {MAX_IMPORT_TARGETS} адресов ({size // 1024} КБ, общий предел тела 64 КБ):",
+          summary["added"], "добавлено")
+    assert summary["added"] == MAX_IMPORT_TARGETS, "большой список не прошёл — предел тела слишком мал"
 finally:
     proc.terminate()
     try: proc.wait(timeout=10)
