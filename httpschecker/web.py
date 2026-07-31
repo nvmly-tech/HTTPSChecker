@@ -238,6 +238,16 @@ class WebApp:
             created_at=existing.created_at if existing else Target(url="").created_at,
         )
 
+    def require_free_url(self, url: str, allow_id: Optional[int] = None) -> None:
+        """Отбивает повтор адреса понятным сообщением.
+
+        Уникальность обеспечивает индекс в базе, но без этой проверки
+        пользователь увидел бы не «адрес уже добавлен», а внутреннюю ошибку.
+        """
+        other = self.db.get_target_by_url(url)
+        if other is not None and other.id != allow_id:
+            raise ApiError(f"Такой адрес уже добавлен: {redact_url(url)}", HTTPStatus.CONFLICT)
+
     def require_target(self, target_id: int) -> Target:
         target = self.db.get_target(target_id)
         if target is None:
@@ -422,12 +432,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _create(self) -> None:
         target = self.app.parse_target(self._json_body())
+        self.app.require_free_url(target.url)
         target_id = self.app.db.add_target(target)
         self._send_json({"id": target_id})
 
     def _update(self, target_id: str) -> None:
         existing = self.app.require_target(int(target_id))
         target = self.app.parse_target(self._json_body(), existing)
+        self.app.require_free_url(target.url, allow_id=existing.id)
         self.app.db.update_target(target)
         # Интервал мог измениться — пересчитываем расписание от текущего момента.
         self.app.scheduler.reschedule_now(existing.id)

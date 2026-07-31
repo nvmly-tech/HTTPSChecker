@@ -18,7 +18,7 @@ from .checker import redact_url
 from .config import MAX_ERROR_CHARS, MAX_URL_CHARS
 from .models import CheckResult, NotifyState, Target, utc_now_iso
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (
@@ -212,6 +212,39 @@ class Database:
                 "INTEGER NOT NULL DEFAULT 0"
             )
 
+        # Уникальность адреса. Индекс создаём только после слияния дублей:
+        # на таблице с повторами он не создастся, и служба не запустится.
+        # Поэтому же его нет в _SCHEMA, который выполняется раньше миграции.
+        merged = self._merge_duplicate_targets()
+        if merged:
+            print(f"Объединено дублирующихся адресов: {merged}", flush=True)
+        self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_targets_url ON targets(url)")
+
+    def _merge_duplicate_targets(self) -> int:
+        """Сводит цели с одинаковым адресом в одну, сохраняя всю историю.
+
+        Раньше одинаковые адреса можно было завести дважды: сопоставление по
+        адресу при импорте видело только одну из таких целей, а вторая тихо
+        оставалась и продолжала опрашивать тот же сервер. Оставляем самую
+        первую (наименьший id) и переносим на неё историю остальных.
+        """
+        duplicates = self._conn.execute(
+            "SELECT url, MIN(id) AS keep FROM targets GROUP BY url HAVING COUNT(*) > 1"
+        ).fetchall()
+        merged = 0
+        for row in duplicates:
+            extra = self._conn.execute(
+                "SELECT id FROM targets WHERE url = ? AND id <> ?", (row["url"], row["keep"])
+            ).fetchall()
+            for item in extra:
+                self._conn.execute(
+                    "UPDATE checks SET target_id = ? WHERE target_id = ?", (row["keep"], item["id"])
+                )
+                # notify_state и остатки истории уберёт каскад по внешнему ключу.
+                self._conn.execute("DELETE FROM targets WHERE id = ?", (item["id"],))
+                merged += 1
+        return merged
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -231,6 +264,12 @@ class Database:
         with self._lock:
             rows = self._conn.execute(sql).fetchall()
         return [_row_to_target(r) for r in rows]
+
+    def get_target_by_url(self, url: str) -> Optional[Target]:
+        """Цель с таким адресом или None. Адрес уникален начиная со схемы 5."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM targets WHERE url = ?", (url,)).fetchone()
+        return _row_to_target(row) if row else None
 
     def get_target(self, target_id: int) -> Optional[Target]:
         with self._lock:
