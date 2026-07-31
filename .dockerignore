@@ -4,6 +4,9 @@
 .idea/
 .vscode/
 
+# Скриншот для README в образе не нужен
+docs/
+
 __pycache__/
 *.py[cod]
 .venv/
