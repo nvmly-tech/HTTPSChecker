@@ -27,7 +27,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from . import APP_NAME, __version__
-from .checker import redact_url
+from .urls import redact_url
 from .config import append_error_log
 from .db import Database
 from .formatting import iso_to_local

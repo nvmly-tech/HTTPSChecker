@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from . import APP_NAME, __version__
-from .checker import normalize_url, redact_url
+from .urls import normalize_url, redact_url
 from .config import (
     MAX_IMPORT_TARGETS,
     MAX_NOTIFY_THRESHOLD,

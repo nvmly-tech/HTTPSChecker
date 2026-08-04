@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from . import APP_NAME, __version__
-from .checker import normalize_url, redact_url, validate_url
+from .urls import normalize_url, redact_url, validate_url
 from .config import (
     CONNECTION_TIMEOUT_SECONDS,
     DEFAULT_RETENTION_DAYS,

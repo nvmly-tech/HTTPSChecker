@@ -6,7 +6,8 @@ require_internet()  # часть проверок идёт к example.com
 
 from httpschecker.db import Database
 from httpschecker.models import Target
-from httpschecker.checker import perform_check, normalize_url, validate_url
+from httpschecker.checker import perform_check
+from httpschecker.urls import normalize_url, validate_url
 from httpschecker.scheduler import Scheduler
 
 class Handler(http.server.BaseHTTPRequestHandler):

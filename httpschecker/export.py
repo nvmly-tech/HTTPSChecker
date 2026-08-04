@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 from typing import IO, Optional
 
-from .checker import redact_url
+from .urls import redact_url
 from .db import Database
 from .formatting import csv_safe
 

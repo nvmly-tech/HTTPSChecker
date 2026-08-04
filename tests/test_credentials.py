@@ -9,7 +9,8 @@ tmp = tempfile.mkdtemp()
 os.environ["HTTPSCHECKER_DB"] = os.path.join(tmp, "c.db")
 
 from httpschecker.config import db_path
-from httpschecker.checker import perform_check, redact_url, validate_url
+from httpschecker.checker import perform_check
+from httpschecker.urls import redact_url, validate_url
 from httpschecker.db import Database
 from httpschecker.export import write_history_csv
 from httpschecker.models import CheckResult, Target

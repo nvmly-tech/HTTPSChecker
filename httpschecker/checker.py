@@ -16,12 +16,10 @@ from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 from .config import MAX_URL_CHARS, USER_AGENT
 from .models import CheckResult, Target, utc_now_iso
+from .urls import ALLOWED_SCHEMES, normalize_url, redact_url, validate_url  # noqa: F401
 
 # Сколько байт тела читаем, чтобы убедиться, что соединение живое.
 _BODY_PROBE_BYTES = 2048
-
-# Единственные схемы, которые приложению вообще позволено открывать.
-ALLOWED_SCHEMES = ("http", "https")
 
 # Сколько минимум секунд оставить на сбор сертификата, если HTTP-фаза
 # израсходовала весь бюджет. Ограничивает и худший случай: timeout + это значение.
@@ -223,62 +221,6 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
                 return None
         self.policy.redirected = True
         return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def normalize_url(url: str) -> str:
-    """Дописывает схему, если пользователь ввёл голый хост."""
-    url = url.strip()
-    if not url:
-        return url
-    if "://" not in url:
-        url = "https://" + url
-    return url
-
-
-def redact_url(url: str | None) -> str | None:
-    """Прячет пароль в адресе вида https://user:secret@host/.
-
-    Логин оставляем — по нему цель узнаётся, секретом он не является.
-    Применяется везде, где адрес показывается или выгружается.
-    """
-    if not url or "@" not in url:
-        return url
-    try:
-        parsed = urlsplit(url)
-        if not parsed.password:
-            return url
-        # hostname и port разбираются лениво и тоже могут бросить ValueError,
-        # поэтому весь разбор идёт под одним try.
-        host = parsed.hostname or ""
-        if parsed.port:
-            host = f"{host}:{parsed.port}"
-        netloc = f"{parsed.username or ''}:***@{host}"
-        return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
-    except ValueError:
-        # Адрес не разбирается (например, битый порт) — прячем всё до «@».
-        head, _, rest = url.partition("@")
-        scheme, sep, _ = head.partition("//")
-        return f"{scheme}{sep}***@{rest}"
-
-
-def validate_url(url: str) -> str | None:
-    """Возвращает текст ошибки или None, если URL пригоден."""
-    if len(url) > MAX_URL_CHARS:
-        return f"Адрес длиннее {MAX_URL_CHARS} символов"
-    parsed = urlparse(url)
-    if parsed.scheme not in ALLOWED_SCHEMES:
-        return "Схема должна быть http или https"
-    if not parsed.hostname:
-        return "В адресе не указан хост"
-    try:
-        has_credentials = bool(parsed.username or parsed.password)
-    except ValueError:
-        has_credentials = False
-    if has_credentials:
-        # urllib и так не умеет userinfo: «user:pass@host» уходит в DNS целиком
-        # и проверка падает. Зато пароль оседал бы в базе и выгрузках открытым.
-        return "Логин и пароль в адресе не поддерживаются — уберите часть до «@»"
-    return None
 
 
 def _build_opener(

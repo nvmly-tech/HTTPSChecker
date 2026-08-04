@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from .checker import redact_url
+from .urls import redact_url
 from .config import MAX_ERROR_CHARS, MAX_URL_CHARS
 from .models import CheckResult, NotifyState, Target, utc_now_iso
 

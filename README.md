@@ -170,6 +170,7 @@ python tests/run.py -v           с полным выводом
 | `httpschecker/config.py` | пути к данным, значения по умолчанию |
 | `httpschecker/models.py` | `Target`, `CheckResult` |
 | `httpschecker/db.py` | схема SQLite, CRUD, статистика, ретеншн |
+| `httpschecker/urls.py` | разбор, проверка и маскировка адресов — без сети |
 | `httpschecker/checker.py` | одна HTTP(S)-проверка + разбор TLS-сертификата |
 | `httpschecker/scheduler.py` | фоновый поток расписания + пул воркеров |
 | `httpschecker/notifications.py` | настройки, решение об уведомлении, отправка в Telegram |
