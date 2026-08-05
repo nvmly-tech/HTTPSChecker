@@ -255,12 +255,42 @@ def build_message(
     return "\n".join(lines)[:MAX_MESSAGE_CHARS]
 
 
+def build_redirect_notice(
+    before: "TelegramConfig", after: "TelegramConfig", now: Optional[datetime] = None
+) -> str:
+    """Предупреждение прежнему получателю о том, что адрес уведомлений сменили.
+
+    Смысл — сделать перенаправление громким. Подменить chat_id может тот, кто
+    добрался до настроек, и заметить это иначе трудно: сообщения просто
+    перестают приходить, а «перестали приходить» выглядит как «всё в порядке».
+    Уходит по прежним настройкам, то есть тому, у кого их и увели.
+    """
+    now = now or datetime.now(timezone.utc)
+    lines = [f"⚠️ {APP_NAME}: настройки уведомлений изменены"]
+    if before.chat_id != after.chat_id:
+        where = after.chat_id or "не задан"
+        lines.append(f"Получатель: {before.chat_id} → {where}")
+    if before.token != after.token:
+        # Значение токена не называем — ни старое, ни новое.
+        lines.append("Токен бота заменён" if after.token else "Токен бота убран")
+    lines.append("Это последнее сообщение сюда.")
+    lines.append("Если меняли не вы — откройте интерфейс и проверьте настройки.")
+    lines.append(iso_to_local(now.isoformat(timespec="seconds")))
+    return "\n".join(lines)[:MAX_MESSAGE_CHARS]
+
+
 class TelegramNotifier:
     """Принимает результаты проверок и отправляет сообщения в отдельном потоке."""
 
     def __init__(self, db: Database):
         self._db = db
-        self._queue: queue.Queue[Optional[str]] = queue.Queue(maxsize=QUEUE_LIMIT)
+        # В очереди не только текст: сообщение может быть привязано к тем
+        # настройкам, которые действовали в момент постановки. Иначе
+        # предупреждение о смене адреса ушло бы по новому адресу — то есть
+        # тому, кто адрес и подменил.
+        self._queue: queue.Queue[Optional[tuple[str, Optional[TelegramConfig]]]] = queue.Queue(
+            maxsize=QUEUE_LIMIT
+        )
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -314,9 +344,14 @@ class TelegramNotifier:
             return
         self.enqueue(build_message(event, target, result, new_state))
 
-    def enqueue(self, text: str) -> None:
+    def enqueue(self, text: str, config: Optional[TelegramConfig] = None) -> None:
+        """Ставит сообщение в очередь.
+
+        config — настройки, которыми его отправить, вместо текущих. Нужен там,
+        где сообщение адресовано именно прежнему получателю.
+        """
         try:
-            self._queue.put_nowait(text)
+            self._queue.put_nowait((text, config))
         except queue.Full:
             # Очередь переполнена — значит Telegram недоступен долго.
             # Теряем сообщение, но не мониторинг.
@@ -334,14 +369,23 @@ class TelegramNotifier:
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                text = self._queue.get(timeout=0.5)
+                item = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            if text is None:
+            if item is None:
                 break
-            config = self.config()
-            if not config.active:
-                continue
+            text, pinned = item
+            if pinned is not None:
+                # Привязанное сообщение уходит по прежнему адресу, даже если
+                # уведомления только что выключили: выключить их — тоже способ
+                # сменить адрес незаметно.
+                if not pinned.configured:
+                    continue
+                config = pinned
+            else:
+                config = self.config()
+                if not config.active:
+                    continue
             error = self._send(config, text)
             if error is None:
                 with self._lock:

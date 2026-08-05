@@ -149,9 +149,25 @@ try:
     print(f"  chat_id={tgs['chat_id']} ({tgs['chat_source']}), порог={tgs['threshold']}, "
           f"напоминания={tgs['repeat_minutes']} мин")
     assert tgs["chat_id"] == "77" and tgs["chat_source"] == "настройки" and tgs["threshold"] == 3
+
+    print("-- смена получателя: прежний чат предупреждён --")
+    # Подменить chat_id может тот, кто добрался до настроек, и заметить это
+    # иначе нечем: сообщения просто перестают приходить, а это выглядит как
+    # «всё в порядке». Предупреждение обязано уйти по прежнему адресу.
+    def notices(chat):
+        return [m for m in SENT if m["body"]["chat_id"] == chat and "изменены" in m["body"]["text"]]
+    assert wait(lambda: notices("42")), "прежний чат не предупредили о смене получателя"
+    warn = notices("42")[-1]
+    print("  ушло в чат 42:"); [print("   ", l) for l in warn["body"]["text"].splitlines()]
+    assert "42 → 77" in warn["body"]["text"], "в предупреждении не назван новый получатель"
+    assert FAKE_TOKEN not in warn["body"]["text"], "токен в тексте предупреждения"
+    assert not notices("77"), "предупреждение ушло тому, кто адрес и подменил"
+
     res = call("/api/telegram/test", {})
-    assert res["sent"] and SENT[-1]["body"]["chat_id"] == "77"
-    print("  тестовое сообщение:", SENT[-1]["body"]["text"][:60])
+    assert res["sent"]
+    to_new = [m for m in SENT if m["body"]["chat_id"] == "77"]
+    assert to_new, "тестовое сообщение не ушло новому получателю"
+    print("  тестовое сообщение:", to_new[-1]["body"]["text"][:60])
 
     for bad, field in (({"threshold": 0}, "Порог"), ({"repeat_minutes": 99999}, "напоминаний")):
         try:
@@ -165,6 +181,38 @@ try:
     tgs = call("/api/telegram", {"reset": True})
     print(f"  chat_id={tgs['chat_id']} ({tgs['chat_source']})")
     assert tgs["chat_id"] == "42" and tgs["chat_source"] == "env"
+    assert wait(lambda: notices("77")), "сброс тоже меняет получателя, а чат 77 не предупреждён"
+
+    print("-- подмена получателя файлом импорта --")
+    # chat_id входит в переносимые настройки, поэтому файл — второй путь
+    # перенаправить уведомления. Закрыть один и оставить другой бессмысленно.
+    n42 = len(notices("42"))
+    call("/api/import", {"format": 1, "targets": [], "settings": {"telegram_chat_id": "99"}})
+    assert call("/api/state")["telegram"]["chat_id"] == "99", "импорт не применил chat_id"
+    assert wait(lambda: len(notices("42")) > n42), "импорт перенаправил уведомления молча"
+    print("  ушло в чат 42:", notices("42")[-1]["body"]["text"].splitlines()[1])
+
+    print("-- выключенные уведомления не прячут подмену --")
+    # Выключить уведомления перед подменой — очевидный способ проделать её
+    # тихо, поэтому предупреждение уходит и при выключенных.
+    call("/api/telegram", {"enabled": False})
+    n99 = len(notices("99"))
+    call("/api/telegram", {"chat_id": "100"})
+    assert wait(lambda: len(notices("99")) > n99), "при выключенных уведомлениях подмена прошла молча"
+    print("  ушло в чат 99:", notices("99")[-1]["body"]["text"].splitlines()[1])
+
+    # Возврат на прежний чат — тоже смена, и её предупреждение уходит в 100.
+    # Дожидаемся, иначе оно прилетит посреди следующей проверки и та
+    # обвинит в лишнем сообщении не тот код.
+    call("/api/telegram", {"chat_id": "42", "enabled": True})
+    assert wait(lambda: notices("100")), "возврат на прежний чат прошёл молча"
+
+    print("-- смена, которой не было, никого не будит --")
+    quiet = len(SENT)
+    call("/api/telegram", {"threshold": 2, "repeat_minutes": 0})
+    time.sleep(2)
+    print(f"  правка порога без смены получателя -> сообщений {len(SENT) - quiet}")
+    assert len(SENT) == quiet, "предупреждение на пустом месте"
 
     print("-- выключение уведомлений --")
     call("/api/telegram", {"enabled": False})

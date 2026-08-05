@@ -52,7 +52,7 @@ from .db import Database
 from .export import write_history_csv
 from .formatting import check_tag, check_verdict, format_cert, format_interval, target_state
 from .models import CheckResult, Target
-from .notifications import TelegramNotifier
+from .notifications import TelegramConfig, TelegramNotifier, build_redirect_notice
 from .scheduler import Scheduler
 from .transfer import EXPORT_FILENAME, TransferError, export_bundle, import_bundle
 from .web_page import DATA_CSP, FAVICON, LOGIN_CSP, LOGIN_PAGE, PAGE, PAGE_CSP
@@ -294,6 +294,31 @@ class WebApp:
         other = self.db.get_target_by_url(url)
         if other is not None and other.id != allow_id:
             raise ApiError(f"Такой адрес уже добавлен: {redact_url(url)}", HTTPStatus.CONFLICT)
+
+    def warn_if_redirected(self, before: TelegramConfig) -> None:
+        """Предупреждает прежний чат, если адрес уведомлений сменился.
+
+        Вызывается из всех путей, которыми настройки меняются, — а их два:
+        форма уведомлений и импорт файла переноса (chat_id входит в
+        переносимые настройки). Пропустить второй значило бы оставить
+        подмену одним файлом.
+
+        Предупреждение уходит по прежним настройкам и в том случае, если
+        уведомления были выключены: выключить их перед подменой — тоже
+        способ проделать её тихо.
+        """
+        after = self.notifier.config()
+        if (before.token, before.chat_id) == (after.token, after.chat_id):
+            return
+        # В журнал — без значения токена: сам факт замены и адреса чатов.
+        append_error_log(
+            "Настройки уведомлений изменены: chat_id "
+            f"{before.chat_id or 'не задан'} → {after.chat_id or 'не задан'}"
+            + (", токен заменён" if before.token != after.token else "")
+        )
+        if not before.configured:
+            return  # некому предупреждать: прежнего получателя не было
+        self.notifier.enqueue(build_redirect_notice(before, after), config=before)
 
     def require_capacity(self) -> None:
         """Отбивает добавление сверх общего предела.
@@ -582,6 +607,9 @@ class Handler(BaseHTTPRequestHandler):
         # адресов легко перерастает 64 КБ.
         payload = self._json_body(limit=_MAX_IMPORT_BYTES)
         replace = bool(payload.pop("replace", False))
+        # chat_id входит в переносимые настройки, то есть файл тоже способен
+        # перенаправить уведомления — снимок нужен и здесь.
+        before = self.app.notifier.config()
         try:
             summary = import_bundle(
                 self.app.db,
@@ -593,6 +621,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         except TransferError as exc:
             raise ApiError(str(exc)) from None
+        self.app.warn_if_redirected(before)
         self._send_json(summary)
 
     def _create(self) -> None:
@@ -660,11 +689,14 @@ class Handler(BaseHTTPRequestHandler):
     def _telegram_settings(self) -> None:
         payload = self._json_body()
         db = self.app.db
+        # Снимок до правки: по нему потом видно, сменился ли получатель.
+        before = self.app.notifier.config()
 
         if payload.get("reset"):
             # Сброс переопределений — возвращаемся к переменным окружения.
             for key in ("telegram_token", "telegram_chat_id"):
                 db.set_setting(key, "")
+            self.app.warn_if_redirected(before)
             self._send_json(self.app.telegram_json())
             return
 
@@ -692,6 +724,7 @@ class Handler(BaseHTTPRequestHandler):
         if "enabled" in payload:
             db.set_setting("telegram_enabled", "1" if payload["enabled"] else "0")
 
+        self.app.warn_if_redirected(before)
         self._send_json(self.app.telegram_json())
 
     def _telegram_test(self) -> None:
