@@ -4,6 +4,7 @@ import urllib.request, urllib.error
 
 from support import ROOT
 tmp = tempfile.mkdtemp()
+FAKE_TOKEN = "000:FAKE-BOT-TOKEN"   # вымышленный, см. пояснение в support.py
 SENT, MODE = [], {"value": "ok"}
 
 class FakeTelegram(http.server.BaseHTTPRequestHandler):
@@ -43,7 +44,7 @@ with socket.socket() as s:
 env = dict(os.environ,
            HTTPSCHECKER_DB=os.path.join(tmp, "tg.db"),
            HTTPSCHECKER_BIND="127.0.0.1", HTTPSCHECKER_PORT=str(PORT),
-           TELEGRAM_API_BASE=TG, TELEGRAM_BOT_TOKEN="111:AAA", TELEGRAM_CHAT_ID="42",
+           TELEGRAM_API_BASE=TG, TELEGRAM_BOT_TOKEN=FAKE_TOKEN, TELEGRAM_CHAT_ID="42",
            TELEGRAM_FAIL_THRESHOLD="2", TELEGRAM_REPEAT_MINUTES="0")
 proc = subprocess.Popen([sys.executable, "server.py"], cwd=ROOT, env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -76,7 +77,7 @@ try:
     print(f"  {tgs}")
     assert tgs["configured"] and tgs["active"] and tgs["token_source"] == "env"
     assert "token" not in json.dumps(tgs).lower() or not tgs.get("token"), "токен не должен отдаваться"
-    assert "111:AAA" not in json.dumps(call("/api/state")), "токен утёк в /api/state"
+    assert FAKE_TOKEN not in json.dumps(call("/api/state")), "токен утёк в /api/state"
 
     print("-- цель отвечает 200: уведомлений нет --")
     tid = call("/api/targets", {"url": SITE, "interval_seconds": 5, "timeout_seconds": 5,
@@ -99,7 +100,7 @@ try:
     msg = SENT[0]
     print(f"  путь: {msg['path']}")
     print("  текст:"); [print("   ", l) for l in msg["body"]["text"].splitlines()]
-    assert msg["path"] == "/bot111:AAA/sendMessage"
+    assert msg["path"] == f"/bot{FAKE_TOKEN}/sendMessage"
     assert msg["body"]["chat_id"] == "42"
     assert "parse_mode" not in msg["body"], "разметка не используется намеренно"
     assert "🔴" in msg["body"]["text"] and "HTTP 500" in msg["body"]["text"]

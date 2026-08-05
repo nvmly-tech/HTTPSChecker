@@ -16,13 +16,13 @@ from httpschecker.export import write_history_csv
 from httpschecker.models import CheckResult, Target
 from httpschecker.web import ApiError, WebApp
 
-SECRET = "hunter2"
+SECRET = "FAKE-PASSWORD"
 
 print("-- маскировка --")
 cases = [
-    ("https://user:hunter2@host/path?q=1", "https://user:***@host/path?q=1"),
-    ("https://user:hunter2@host:8443/", "https://user:***@host:8443/"),
-    ("https://:hunter2@host/", "https://:***@host/"),
+    (f"https://user:{SECRET}@host/path?q=1", "https://user:***@host/path?q=1"),
+    (f"https://user:{SECRET}@host:8443/", "https://user:***@host:8443/"),
+    (f"https://:{SECRET}@host/", "https://:***@host/"),
     ("https://user@host/", "https://user@host/"),          # логин без пароля — не секрет
     ("https://host/path@tail", "https://host/path@tail"),  # '@' в пути
     ("https://host/", "https://host/"),
@@ -32,7 +32,7 @@ for raw, expect in cases:
     got = redact_url(raw)
     assert got == expect, f"{raw!r} -> {got!r}, ожидалось {expect!r}"
 print("  пароль скрыт, логин сохранён, посторонние '@' не тронуты")
-assert SECRET not in str(redact_url("https://user:hunter2@host:notaport/"))  # битый порт
+assert SECRET not in str(redact_url(f"https://user:{SECRET}@host:notaport/"))  # битый порт
 
 print("-- адрес с паролем не принимается --")
 err = validate_url(f"https://user:{SECRET}@example.com/")

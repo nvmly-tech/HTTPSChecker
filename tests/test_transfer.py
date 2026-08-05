@@ -8,7 +8,7 @@ from httpschecker.config import MAX_TARGETS, MAX_URL_CHARS
 from httpschecker.transfer import EXPORT_FORMAT, TransferError, export_bundle, import_bundle
 from httpschecker.web import WebApp
 
-TOKEN = "111:SUPERSECRETTOKEN"
+FAKE_TOKEN = "000:FAKE-BOT-TOKEN"
 
 
 def fresh(name):
@@ -28,7 +28,7 @@ def fill(db):
     db.set_setting("retention_days", "45")
     db.set_setting("telegram_chat_id", "42")
     db.set_setting("telegram_threshold", "3")
-    db.set_setting("telegram_token", TOKEN)
+    db.set_setting("telegram_token", FAKE_TOKEN)
     return ids
 
 
@@ -44,8 +44,8 @@ assert "checks" not in bundle and "history" not in bundle, "история в ф
 
 print("\n=== 2. токен не утекает ===")
 raw = json.dumps(bundle, ensure_ascii=False)
-print("  строка выгрузки содержит токен:", TOKEN in raw)
-assert TOKEN not in raw and "telegram_token" not in bundle["settings"]
+print("  строка выгрузки содержит токен:", FAKE_TOKEN in raw)
+assert FAKE_TOKEN not in raw and "telegram_token" not in bundle["settings"]
 
 print("\n=== 3. круговой перенос: все девять полей ===")
 dst, dst_app = fresh("dst.db")
@@ -148,10 +148,10 @@ assert probe.get_setting("какая_то_будущая", "") == ""
 
 print("\n=== 10. старая цель с паролем выгружается замаскированной ===")
 legacy, legacy_app = fresh("legacy.db")
-legacy.add_target(Target(url="https://user:hunter2@old.example/", interval_seconds=300, timeout_seconds=5))
+legacy.add_target(Target(url="https://user:FAKE-PASSWORD@old.example/", interval_seconds=300, timeout_seconds=5))
 out = export_bundle(legacy)
 print("  в файле:", out["targets"][0]["url"])
-assert "hunter2" not in json.dumps(out) and "user:***@" in out["targets"][0]["url"]
+assert "FAKE-PASSWORD" not in json.dumps(out) and "user:***@" in out["targets"][0]["url"]
 try:
     import_bundle(probe, out, probe_app.parse_target)
     raise AssertionError("замаскированный адрес принят")

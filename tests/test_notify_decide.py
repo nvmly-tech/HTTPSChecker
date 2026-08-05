@@ -59,7 +59,7 @@ print("  событие после перезапуска:", event)
 assert event is None, "повторное уведомление о том же сбое"
 
 print("-- текст сообщений --")
-target = Target(url="https://user:hunter2@example.com/", id=1)
+target = Target(url="https://user:FAKE-PASSWORD@example.com/", id=1)
 down_state = NotifyState(1, DOWN, 2, since=T0.isoformat(), last_notified=T0.isoformat())
 msgs = {
     DOWN: build_message(DOWN, target, res(False, status_code=500, response_ms=434, error="Неуспешный код ответа: HTTP 500"), down_state, now=T0),
@@ -70,7 +70,7 @@ for name, text in msgs.items():
     print(f"  --- {name} ---")
     for line in text.splitlines():
         print("   ", line)
-    assert "hunter2" not in text, "пароль в сообщении"
+    assert "FAKE-PASSWORD" not in text, "пароль в сообщении"
     assert "user:***@" in text
 for marker, text in (("🔴", msgs[DOWN]), ("3 ч", msgs[STILL_DOWN]), ("🟢", msgs[RECOVERED]), ("25 мин", msgs[RECOVERED])):
     assert marker in text, f"{marker!r} нет в сообщении"

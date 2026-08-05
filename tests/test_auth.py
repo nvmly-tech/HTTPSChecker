@@ -15,13 +15,13 @@ from httpschecker.auth import (
 )
 from httpschecker.transfer import EXPORTED_SETTINGS
 
-PASSWORD = "пароль-для-теста"
+PASSWORD = "FAKE-пароль-для-теста"
 # Токен латиницей: заголовки HTTP переносят латиницу, и многие клиенты —
 # в том числе urllib из стандартной библиотеки — просто откажутся отправить
 # кириллический. Что сервер и такой разберёт правильно, проверяется отдельно,
 # без сети (группа 4): байты с провода приходят декодированными как latin-1.
-TOKEN = "T0ken-dlya-skriptov-9f3a2b"
-UNICODE_TOKEN = "токен-скриптов-ЮНИКОД"
+TOKEN = "FAKE-API-TOKEN-FOR-SCRIPTS"
+UNICODE_TOKEN = "FAKE-ТОКЕН-КИРИЛЛИЦЕЙ"
 
 print("=== 1. хеш пароля ===")
 h = hash_password(PASSWORD)
@@ -101,10 +101,10 @@ print(f"  открытый пароль из окружения: источни�
 assert cfg.enabled and verify_password(cfg.password_hash, PASSWORD)
 assert second_ms < first_ms / 5, "хеш пересчитывается на каждый запрос"
 assert db.get_setting("auth_password_hash", "") == "", "открытый пароль осел в базе"
-db.set_setting("auth_password_hash", hash_password("другой-пароль"))
+db.set_setting("auth_password_hash", hash_password("FAKE-другой-пароль"))
 cfg = AuthConfig.load(db)
 print(f"  заданный в интерфейсе перекрывает окружение: {cfg.password_source!r}")
-assert cfg.password_source == "настройки" and verify_password(cfg.password_hash, "другой-пароль")
+assert cfg.password_source == "настройки" and verify_password(cfg.password_hash, "FAKE-другой-пароль")
 db.set_setting("auth_password_hash", "")
 del os.environ["HTTPSCHECKER_PASSWORD"]
 os.environ["HTTPSCHECKER_API_TOKEN"] = TOKEN
@@ -122,7 +122,7 @@ wire = UNICODE_TOKEN.encode("utf-8").decode("latin-1")  # так его увид
 uni = AuthConfig.load(db)
 print(f"  кириллический токен, как его видит сервер: {wire[:18]}…")
 assert token_matches(uni, "Bearer " + wire), "кириллический токен не сошёлся"
-assert not token_matches(uni, "Bearer " + UNICODE_TOKEN.replace("ЮНИКОД", "ДРУГОЙ"))
+assert not token_matches(uni, "Bearer " + UNICODE_TOKEN.replace("КИРИЛЛИЦЕЙ", "ДРУГИМ"))
 del os.environ["HTTPSCHECKER_API_TOKEN"]
 db.close()
 
@@ -271,7 +271,7 @@ try:
     assert "scrypt$" not in text
 
     print("\n=== 11. смена пароля сбрасывает сессии ===")
-    code, payload, _ = call(secured, "/api/auth", {"password": "новый-пароль-1"}, cookie=session)
+    code, payload, _ = call(secured, "/api/auth", {"password": "FAKE-новый-пароль"}, cookie=session)
     print(f"  без текущего пароля -> {code} {payload.get('error')}")
     assert code == 403, "пароль сменился без подтверждения"
     code, payload, _ = call(secured, "/api/auth",
@@ -281,7 +281,7 @@ try:
     other = call(secured, "/api/login", {"password": PASSWORD})[2]["Set-Cookie"].split(";")[0]
     assert call(secured, "/api/state", cookie=other)[0] == 200
     code, payload, headers = call(secured, "/api/auth",
-                                  {"current": PASSWORD, "password": "новый-пароль-1"},
+                                  {"current": PASSWORD, "password": "FAKE-новый-пароль"},
                                   cookie=session)
     fresh = headers["Set-Cookie"].split(";")[0]
     print(f"  смена пароля        -> {code}, выдана новая сессия")
@@ -293,7 +293,7 @@ try:
     assert call(secured, "/api/state", cookie=session)[0] == 401
     assert call(secured, "/api/state", cookie=other)[0] == 401, "смена пароля не выгнала вошедших"
     assert call(secured, "/api/login", {"password": PASSWORD})[0] == 401, "старый пароль ещё работает"
-    assert call(secured, "/api/login", {"password": "новый-пароль-1"})[0] == 200
+    assert call(secured, "/api/login", {"password": "FAKE-новый-пароль"})[0] == 200
 
     # Теперь хеш лежит в той же таблице настроек, что и переносимые значения:
     # самое время убедиться, что белый список действительно его не пускает.
@@ -302,7 +302,7 @@ try:
     bundle = call(secured, "/export.json", cookie=fresh, raw=True)[1].decode()
     print(f"  хеш в базе, а в файле переноса: {', '.join(json.loads(bundle)['settings'])}")
     assert "scrypt$" not in bundle and "auth_password_hash" not in bundle
-    assert "новый-пароль-1" not in bundle
+    assert "FAKE-новый-пароль" not in bundle
 
     print("\n=== 12. выход ===")
     code, _, headers = call(secured, "/api/logout", {}, cookie=fresh)
@@ -324,14 +324,14 @@ try:
     }
     code, body, _ = call(plain, "/", raw=True)
     assert b"<title>HTTPSChecker</title>" in body, "без пароля сразу открывается интерфейс"
-    code, payload, headers = call(plain, "/api/auth", {"password": "первый-пароль"})
+    code, payload, headers = call(plain, "/api/auth", {"password": "FAKE-первый-пароль"})
     print(f"  задание первого пароля без подтверждения -> {code}")
     assert code == 200 and "Set-Cookie" in headers
     new_session = headers["Set-Cookie"].split(";")[0]
     print(f"  теперь без cookie: {call(plain, '/api/state')[0]}, "
           f"с cookie: {call(plain, '/api/state', cookie=new_session)[0]}")
     assert call(plain, "/api/state")[0] == 401 and call(plain, "/api/state", cookie=new_session)[0] == 200
-    code, payload, _ = call(plain, "/api/auth", {"current": "первый-пароль", "reset": True},
+    code, payload, _ = call(plain, "/api/auth", {"current": "FAKE-первый-пароль", "reset": True},
                             cookie=new_session)
     print(f"  снятие пароля -> {code}, /api/state без cookie: {call(plain, '/api/state')[0]}")
     assert code == 200 and call(plain, "/api/state")[0] == 200
@@ -340,7 +340,7 @@ try:
     codes = [call(secured, "/api/login", {"password": f"мимо-{i}"})[0] for i in range(6)]
     print(f"  шесть попыток подряд -> {codes}")
     assert codes.count(401) == 5 and codes[-1] == 429, "порог блокировки не сработал"
-    code, payload, _ = call(secured, "/api/login", {"password": "новый-пароль-1"})
+    code, payload, _ = call(secured, "/api/login", {"password": "FAKE-новый-пароль"})
     print(f"  верный пароль во время блокировки -> {code} {payload['error']}")
     assert code == 429, "блокировка обходится верным паролем"
 
