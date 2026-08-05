@@ -5,8 +5,9 @@ services:
     container_name: httpschecker
     restart: unless-stopped
     ports:
-      # Только петля: интерфейс без аутентификации не должен быть виден из сети.
-      # Убрав "127.0.0.1:", вы откроете его всем, кто дотянется до этой машины.
+      # Только петля. Пароль включается по желанию, и без него служба не должна
+      # быть видна из сети. Убрав "127.0.0.1:", вы откроете её всем, кто
+      # дотянется до этой машины, — задайте тогда хотя бы HTTPSCHECKER_PASSWORD.
       - "127.0.0.1:55667:55667"
     volumes:
       # База лежит в каталоге проекта: её видно на месте, можно скопировать
@@ -27,8 +28,22 @@ services:
       # в docker inspect попадёт только путь. Раскомментируйте вместе с
       # блоками secrets ниже и положите токен в secrets/telegram_token:
       # TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_token
+      #
+      # Вход в интерфейс. Пока пароль не задан, службой распоряжается любой,
+      # кто дотянулся до порта, — включая других пользователей этой машины.
+      # Пароль можно задать и прямо в интерфейсе, кнопкой «Вход».
+      HTTPSCHECKER_PASSWORD: ${HTTPSCHECKER_PASSWORD:-}
+      # Токен для скриптов и cron: Authorization: Bearer <токен>.
+      HTTPSCHECKER_API_TOKEN: ${HTTPSCHECKER_API_TOKEN:-}
+      # Готовый хеш вместо открытого пароля — тогда пароля нет ни в .env,
+      # ни в docker inspect. Как посчитать, написано в README.
+      # HTTPSCHECKER_PASSWORD_HASH_FILE: /run/secrets/httpschecker_password_hash
+      # Ставьте 1, если перед службой стоит TLS: тогда cookie сессии получит
+      # флаг Secure. На http:// с этим флагом браузер её просто не сохранит.
+      # HTTPSCHECKER_COOKIE_SECURE: "1"
     # secrets:
     #   - telegram_token
+    #   - httpschecker_password_hash
     # Служба только исходящие соединения и открывает — записывать ей некуда.
     read_only: true
     tmpfs:
@@ -41,3 +56,5 @@ services:
 # secrets:
 #   telegram_token:
 #     file: ./secrets/telegram_token
+#   httpschecker_password_hash:
+#     file: ./secrets/httpschecker_password_hash

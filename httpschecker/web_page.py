@@ -111,11 +111,14 @@ PAGE = """<!doctype html>
   <button id="monitor" class="primary">…</button>
   <span id="monitor-state" class="pill muted">…</span>
   <span id="telegram-state" class="pill muted" title="Уведомления в Telegram"></span>
+  <span id="auth-state" class="pill muted" title="Вход в интерфейс"></span>
   <div class="spacer"></div>
   <button id="add">Добавить адрес</button>
   <button id="telegram">Уведомления</button>
   <button id="transfer">Перенос</button>
+  <button id="auth">Вход</button>
   <button id="settings">Настройки</button>
+  <button id="logout" hidden>Выйти</button>
 </header>
 
 <main>
@@ -234,6 +237,27 @@ PAGE = """<!doctype html>
   </div>
 </form></dialog>
 
+<dialog id="au"><form class="card" method="dialog">
+  <h2>Вход в интерфейс</h2>
+  <p class="muted note">
+    Пока пароль не задан, службой распоряжается любой, кто дотянулся до порта, —
+    включая других пользователей этой машины. Пароль закрывает и интерфейс, и API.
+  </p>
+  <label id="au-current-row">Текущий пароль
+    <input type="password" id="au-current" autocomplete="current-password">
+  </label>
+  <label>Новый пароль <span class="muted">(не короче 8 символов)</span>
+    <input type="password" id="au-new" autocomplete="new-password">
+  </label>
+  <label>Ещё раз<input type="password" id="au-again" autocomplete="new-password"></label>
+  <p id="au-status" class="muted note"></p>
+  <div class="row-end">
+    <button type="button" id="au-reset">Убрать пароль</button>
+    <button type="button" id="au-cancel">Закрыть</button>
+    <button type="button" id="au-save" class="primary">Сохранить</button>
+  </div>
+</form></dialog>
+
 <div id="toast"></div>
 
 <script>
@@ -256,6 +280,9 @@ async function api(path, body) {
     body: JSON.stringify(body),
   };
   const res = await fetch(path, opts);
+  // Сессия истекла или её сбросили сменой пароля: перезагрузка приведёт
+  // на страницу входа — её отдаёт тот же адрес «/».
+  if (res.status === 401) { location.reload(); throw new Error("Требуется вход"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
   return data;
@@ -343,6 +370,22 @@ function renderTelegram(tg) {
   el.className = "pill ok";
 }
 
+let auth = null;
+
+function renderAuth(a) {
+  auth = a;
+  const el = $("auth-state");
+  $("logout").hidden = !a.enabled;
+  if (!a.enabled) {
+    // Не украшение: без пароля интерфейс открыт любому, кто дотянулся до порта.
+    el.textContent = "вход не настроен";
+    el.className = "pill warn";
+    return;
+  }
+  el.textContent = a.password_set ? "вход по паролю" : "вход только по токену";
+  el.className = "pill " + (a.password_set ? "ok" : "warn");
+}
+
 function select(id) {
   selected = id;
   $("export").href = "/export.csv?target=" + id;
@@ -357,6 +400,7 @@ async function refresh() {
     $("monitor-state").textContent = state.monitoring ? "работает" : "остановлен";
     $("monitor-state").className = "pill " + (state.monitoring ? "ok" : "muted");
     renderTelegram(state.telegram);
+    renderAuth(state.auth);
     if (selected !== null && !state.targets.some((t) => t.id === selected)) selected = null;
     if (selected === null && state.targets.length) selected = state.targets[0].id;
     $("export").href = selected === null ? "/export.csv" : "/export.csv?target=" + selected;
@@ -520,6 +564,64 @@ $("tr-file").onchange = async () => {
   }
 };
 
+function authStatusText(a) {
+  if (!a.enabled) return "Пароль не задан: вход не спрашивается ни у кого.";
+  const src = { env: "переменная окружения", "файл": "файл секрета",
+                "настройки": "задан здесь" }[a.password_source] || "не задан";
+  const parts = [a.password_set ? `Пароль: ${src}` : "Пароль не задан"];
+  if (a.token_set) parts.push("токен для скриптов задан");
+  parts.push(`открытых сессий: ${a.sessions}`);
+  return parts.join(" · ");
+}
+
+async function openAuth() {
+  const a = auth || (await api("/api/state")).auth;
+  $("au-current").value = "";
+  $("au-new").value = "";
+  $("au-again").value = "";
+  // Текущий пароль спрашиваем, только когда он есть: сервер в этом случае
+  // его и не проверяет, а пустое поле сбивало бы с толку.
+  $("au-current-row").hidden = !a.password_set;
+  $("au-reset").hidden = !(a.password_set && a.password_source === "настройки");
+  $("au-status").textContent = authStatusText(a);
+  $("au").showModal();
+}
+
+async function saveAuth(extra) {
+  const payload = Object.assign({ current: $("au-current").value }, extra || {});
+  const r = await api("/api/auth", payload);
+  $("au-current").value = ""; $("au-new").value = ""; $("au-again").value = "";
+  await refresh();
+  return r;
+}
+
+$("auth").onclick = () => openAuth().catch((e) => toast(e.message, true));
+$("au-cancel").onclick = () => $("au").close();
+$("au-save").onclick = async () => {
+  if ($("au-new").value !== $("au-again").value) {
+    $("au-status").textContent = "Пароли не совпадают";
+    return;
+  }
+  try {
+    await saveAuth({ password: $("au-new").value });
+    $("au").close();
+    toast("Пароль сохранён, остальные сессии сброшены");
+  } catch (e) { $("au-status").textContent = e.message; toast(e.message, true); }
+};
+$("au-reset").onclick = async () => {
+  if (!confirm("Убрать пароль?\\n\\nПосле этого интерфейсом сможет распоряжаться " +
+               "любой, кто дотянется до порта.")) return;
+  try {
+    await saveAuth({ reset: true });
+    $("au").close();
+    toast("Пароль убран");
+  } catch (e) { $("au-status").textContent = e.message; toast(e.message, true); }
+};
+$("logout").onclick = async () => {
+  try { await api("/api/logout", {}); } catch (e) { /* всё равно уходим */ }
+  location.reload();
+};
+
 $("add").onclick = () => openEditor(null);
 $("monitor").onclick = () => act(async () => {
   const state = await api("/api/state");
@@ -549,6 +651,100 @@ setInterval(refresh, 3000);
 """
 
 
+LOGIN_PAGE = """<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вход · HTTPSChecker</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f8; --panel: #ffffff; --line: #dcdfe4; --text: #1b1d21;
+    --muted: #6b7280; --fail: #b00020; --accent: #2456c7; --accent-text: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181d; --panel: #1e2127; --line: #2f333b; --text: #e6e8ec;
+      --muted: #9aa1ad; --fail: #ff6b7f; --accent: #5b8cff; --accent-text: #0d1017;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;
+  }
+  form {
+    display: grid; gap: 14px; padding: 26px; width: min(360px, 92vw);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  }
+  h1 { font-size: 17px; margin: 0; font-weight: 650; }
+  label { display: grid; gap: 5px; font-size: 13px; }
+  input {
+    font: inherit; padding: 7px 9px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+  }
+  button {
+    font: inherit; padding: 7px 11px; border-radius: 6px; cursor: pointer;
+    background: var(--accent); border: 1px solid var(--accent); color: var(--accent-text);
+  }
+  button[disabled] { opacity: .6; cursor: progress; }
+  .muted { color: var(--muted); margin: 0; font-size: 13px; }
+  .err { color: var(--fail); margin: 0; font-size: 13px; }
+</style>
+</head>
+<body>
+<form id="form">
+  <h1>HTTPSChecker</h1>
+  <p class="muted">Служба закрыта паролем.</p>
+  <label>Пароль
+    <input type="password" id="password" autocomplete="current-password" autofocus required>
+  </label>
+  <p id="error" class="err" hidden></p>
+  <p id="nojs" class="err">Для входа нужен JavaScript — включите его для этой страницы.</p>
+  <button type="submit" id="submit">Войти</button>
+</form>
+<script>
+const form = document.getElementById("form");
+const error = document.getElementById("error");
+const password = document.getElementById("password");
+const submit = document.getElementById("submit");
+
+// Скрипт работает — значит предупреждение не нужно. Если его заблокировали
+// (отключён JavaScript, разошедшийся хеш в политике), надпись останется на
+// месте и объяснит, почему кнопка ничего не делает.
+document.getElementById("nojs").hidden = true;
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  error.hidden = true;
+  submit.disabled = true;
+  try {
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-HTTPSChecker": "1" },
+      body: JSON.stringify({ password: password.value }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    location.replace("/");
+    return;                        // страница уходит — поле не трогаем
+  } catch (e) {
+    error.textContent = e.message;
+    error.hidden = false;
+    password.value = "";
+    password.focus();
+    submit.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
+"""
+
+
 # Иконка вкладки. Свой файл, а не data-URI: так в политике достаточно
 # img-src 'self' и не приходится разрешать схему data:. Заодно на этот адрес
 # отвечает и автоматический запрос браузера за /favicon.ico.
@@ -571,29 +767,38 @@ def _hash(content: str) -> str:
     return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
 
 
-def _block(tag: str) -> str:
-    match = re.search(rf"<{tag}>(.*?)</{tag}>", PAGE, re.S)
-    if match is None:  # pragma: no cover — страница собирается здесь же
+def _block(tag: str, source: str) -> str:
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", source, re.S)
+    if match is None:  # pragma: no cover — страницы собираются здесь же
         raise RuntimeError(f"на странице нет блока <{tag}>")
     return match.group(1)
 
 
-# Политика для страницы. Вместо 'unsafe-inline' — хеши конкретных блоков:
-# если на страницу когда-нибудь просочится чужой скрипт, выполнить его
-# браузер откажется. Inline-атрибутов style= в разметке нет намеренно —
-# они потребовали бы вернуть 'unsafe-inline' обратно.
-PAGE_CSP = "; ".join(
-    (
-        "default-src 'none'",
-        f"script-src {_hash(_block('script'))}",
-        f"style-src {_hash(_block('style'))}",
-        "connect-src 'self'",   # fetch к своему же API
-        "img-src 'self'",       # иконка вкладки; при default-src 'none' без этого не загрузится
-        "form-action 'self'",
-        "base-uri 'none'",
-        "frame-ancestors 'none'",
+def _page_csp(source: str) -> str:
+    """Политика для страницы: хеши считаются из неё самой.
+
+    Вместо 'unsafe-inline' — хеши конкретных блоков: если на страницу
+    когда-нибудь просочится чужой скрипт, выполнить его браузер откажется.
+    Inline-атрибутов style= в разметке нет намеренно — они потребовали бы
+    вернуть 'unsafe-inline' обратно. У страницы входа блоки свои, поэтому и
+    политика у неё своя: разметка и правило меняются вместе и разойтись не могут.
+    """
+    return "; ".join(
+        (
+            "default-src 'none'",
+            f"script-src {_hash(_block('script', source))}",
+            f"style-src {_hash(_block('style', source))}",
+            "connect-src 'self'",   # fetch к своему же API
+            "img-src 'self'",       # иконка вкладки; при default-src 'none' без этого не загрузится
+            "form-action 'self'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+        )
     )
-)
+
+
+PAGE_CSP = _page_csp(PAGE)
+LOGIN_CSP = _page_csp(LOGIN_PAGE)
 
 # Для JSON и CSV не нужен вообще ни один источник.
 DATA_CSP = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"

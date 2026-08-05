@@ -7,14 +7,17 @@ import os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 from support import ROOT, require_browser
 
 BROWSER = require_browser()
-from httpschecker.web_page import DATA_CSP, FAVICON, PAGE, PAGE_CSP
+from httpschecker.web_page import DATA_CSP, FAVICON, LOGIN_CSP, LOGIN_PAGE, PAGE, PAGE_CSP
 
 print("=== политика ===")
 for part in PAGE_CSP.split("; "):
     print("  ", part)
-assert "unsafe-inline" not in PAGE_CSP and "unsafe-eval" not in PAGE_CSP
-assert 'style="' not in PAGE, "в разметке остался inline-атрибут style="
-assert not re.search(r"<[^>]+ on[a-z]+=", PAGE), "в разметке остался inline-обработчик"
+for name, page, csp in (("главной", PAGE, PAGE_CSP), ("входа", LOGIN_PAGE, LOGIN_CSP)):
+    assert "unsafe-inline" not in csp and "unsafe-eval" not in csp, name
+    assert 'style="' not in page, f"на странице {name} остался inline-атрибут style="
+    assert not re.search(r"<[^>]+ on[a-z]+=", page), f"на странице {name} остался inline-обработчик"
+assert LOGIN_CSP != PAGE_CSP, "у страницы входа обязаны быть свои хеши, а не чужие"
+print("  у страницы входа своя политика, хеши считаются из неё самой")
 print("  данные:", DATA_CSP)
 
 with socket.socket() as s:
@@ -84,11 +87,12 @@ try:
     print("\n=== контрольный опыт: внедрённый скрипт ===")
     evil = PAGE.replace("</body>", '<script>document.title="ВЗЛОМАНО"</script></body>')
 
-    def load_evil(csp):
+    def load(html, csp):
+        """Отдаёт страницу с заданной политикой и возвращает (заголовок, DOM)."""
         import http.server, threading
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                body = evil.encode()
+                body = html.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -103,18 +107,87 @@ try:
                 [browser, "--headless", "--no-sandbox", "--disable-gpu",
                  f"--user-data-dir={tempfile.mkdtemp()}", "--virtual-time-budget=5000",
                  "--dump-dom", f"http://127.0.0.1:{srv.server_address[1]}/"],
-                capture_output=True, text=True, timeout=90).stdout
-            return re.search(r"<title>([^<]*)</title>", out).group(1)
+                capture_output=True, text=True, timeout=90)
+            title = re.search(r"<title>([^<]*)</title>", out.stdout).group(1)
+            return title, out.stdout
         finally:
             srv.shutdown()
 
-    control = load_evil(None)
-    treated = load_evil(PAGE_CSP)
+    control = load(evil, None)[0]
+    treated = load(evil, PAGE_CSP)[0]
     print(f"  без политики: {control!r}")
     print(f"  с политикой:  {treated!r}")
     assert control == "ВЗЛОМАНО", "контроль не сработал — проверка ничего не доказывает"
     assert treated == "HTTPSChecker", "политика не заблокировала внедрённый скрипт"
     print("  разница только в заголовке — блокирует именно политика")
+
+    print("\n=== страница входа в браузере ===")
+    # Скрипт формы прячет надпись «нужен JavaScript» — по ней и видно, выполнил
+    # ли его браузер. Контроль тут же: с чужой политикой хеш не сойдётся,
+    # скрипт будет отвергнут и надпись останется на месте.
+    ran = re.compile(r'<p id="nojs"[^>]*\bhidden\b')
+    own_title, own_dom = load(LOGIN_PAGE, LOGIN_CSP)
+    wrong_title, wrong_dom = load(LOGIN_PAGE, PAGE_CSP)
+    print(f"  со своей политикой: {own_title!r}, скрипт выполнился: {bool(ran.search(own_dom))}")
+    print(f"  с чужой политикой:  {wrong_title!r}, скрипт выполнился: {bool(ran.search(wrong_dom))}")
+    assert ran.search(own_dom), "хеш разошёлся с содержимым — браузер отверг скрипт формы входа"
+    assert not ran.search(wrong_dom), "чужая политика не заблокировала — проверка ничего не доказывает"
+    print("  разница только в заголовке — хеш действительно проверяется")
+
+    print("\n=== интерфейс при включённом входе ===")
+    # Настоящую cookie сессии в headless Chromium из командной строки не занести,
+    # поэтому состояние отдаёт подставной API. Проверяется именно отрисовка:
+    # ошибка в ней остановила бы весь цикл обновления страницы, и признаком
+    # служит то, что кнопка мониторинга успела смениться с «…».
+    import http.server, json, threading
+
+    def dump_with_state(auth):
+        state = {"app": "HTTPSChecker", "db": "/data/history.db", "monitoring": True,
+                 "retention_days": 30, "targets": [], "events": [],
+                 "telegram": {"configured": False, "active": False, "enabled": True,
+                              "token_set": False, "token_source": "", "chat_id": "",
+                              "chat_source": "", "threshold": 2, "repeat_minutes": 60,
+                              "sent": 0, "last_error": None},
+                 "auth": auth}
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/api/state"):
+                    body, ctype, csp = json.dumps(state).encode(), "application/json", DATA_CSP
+                elif self.path.startswith("/favicon"):
+                    body, ctype, csp = FAVICON.encode(), "image/svg+xml", DATA_CSP
+                else:
+                    body, ctype, csp = PAGE.encode(), "text/html; charset=utf-8", PAGE_CSP
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Security-Policy", csp)
+                self.end_headers(); self.wfile.write(body)
+            def log_message(self, *a): pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            return subprocess.run(
+                [browser, "--headless", "--no-sandbox", "--disable-gpu",
+                 f"--user-data-dir={tempfile.mkdtemp()}", "--virtual-time-budget=6000",
+                 "--dump-dom", f"http://127.0.0.1:{srv.server_address[1]}/"],
+                capture_output=True, text=True, timeout=90).stdout
+        finally:
+            srv.shutdown()
+
+    for auth, expect_pill, expect_logout in (
+        ({"enabled": True, "password_set": True, "password_source": "настройки",
+          "token_set": False, "sessions": 1}, "вход по паролю", True),
+        ({"enabled": False, "password_set": False, "password_source": "",
+          "token_set": False, "sessions": 0}, "вход не настроен", False),
+    ):
+        dom = dump_with_state(auth)
+        pill = re.search(r'<span id="auth-state"[^>]*>([^<]*)</span>', dom)
+        logout = re.search(r'<button id="logout"([^>]*)>', dom)
+        monitor = re.search(r'<button id="monitor"[^>]*>([^<]*)</button>', dom)
+        shown = "hidden" not in logout.group(1)
+        print(f"  enabled={auth['enabled']}: плашка {pill.group(1)!r}, кнопка «Выйти» видна: {shown}")
+        assert monitor.group(1) != "…", "обновление страницы прервалось — ошибка в отрисовке"
+        assert pill.group(1) == expect_pill and shown is expect_logout
 finally:
     proc.terminate()
     try: proc.wait(timeout=10)

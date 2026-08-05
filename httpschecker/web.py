@@ -22,6 +22,16 @@ from urllib.parse import parse_qs, urlparse
 
 from . import APP_NAME, __version__
 from .urls import normalize_url, redact_url, validate_url
+from .auth import (
+    SETTING_HASH,
+    AuthConfig,
+    LoginGuard,
+    SessionStore,
+    hash_password,
+    password_problem,
+    token_matches,
+    verify_password,
+)
 from .config import (
     CONNECTION_TIMEOUT_SECONDS,
     DEFAULT_RETENTION_DAYS,
@@ -29,8 +39,11 @@ from .config import (
     MAX_CONNECTIONS,
     MAX_RETENTION_DAYS,
     MIN_INTERVAL_SECONDS,
+    SESSION_COOKIE,
+    SESSION_TTL_SECONDS,
     allowed_hosts,
     append_error_log,
+    env_flag,
     safe_log_text,
 )
 from .db import Database
@@ -40,17 +53,31 @@ from .models import CheckResult, Target
 from .notifications import TelegramNotifier
 from .scheduler import Scheduler
 from .transfer import EXPORT_FILENAME, TransferError, export_bundle, import_bundle
-from .web_page import DATA_CSP, FAVICON, PAGE, PAGE_CSP
+from .web_page import DATA_CSP, FAVICON, LOGIN_CSP, LOGIN_PAGE, PAGE, PAGE_CSP
 
 _HISTORY_LIMIT = 500
 _MAX_BODY_BYTES = 64 * 1024
 # Импорт — единственный случай, когда тело законно большое: сотня адресов
 # не умещается в предел, рассчитанный на короткие формы.
 _MAX_IMPORT_BYTES = 1024 * 1024
+# Сколько дочитывать у отвергнутого запроса (см. _drain_body). С запасом над
+# пределом импорта: файл на пару мегабайт — обычная ошибка человека, и на неё
+# лучше ответить «слишком большой запрос», чем оборвать соединение.
+_MAX_DRAIN_BYTES = 8 * 1024 * 1024
 # Заголовок, который нельзя подделать простой формой с чужого сайта: браузер
-# потребует preflight-запрос и получит отказ. Дешёвая защита от CSRF, пока
-# у интерфейса нет собственной аутентификации.
+# потребует preflight-запрос и получит отказ. Дешёвая защита от CSRF; вместе
+# с SameSite=Strict на cookie сессии это два независимых рубежа.
 _GUARD_HEADER = "X-HTTPSChecker"
+
+# Пути, доступные без входа. /healthz нужен HEALTHCHECK контейнера, иконку
+# браузер просит сам ещё до всякой страницы, /api/login — сама форма входа,
+# а «/» отдаёт страницу входа вместо интерфейса (решает _page).
+_OPEN_PATHS = (
+    r"^/$",
+    r"^/healthz$",
+    r"^/favicon\.(svg|ico)$",
+    r"^/api/login$",
+)
 
 
 def request_host(raw: Optional[str]) -> str:
@@ -78,9 +105,14 @@ class WebApp:
         self.db = db
         self.notifier = TelegramNotifier(db)
         self.scheduler = Scheduler(db, on_result=self._on_result, notifier=self.notifier)
+        self.sessions = SessionStore()
+        self.login_guard = LoginGuard()
         self._events: deque[dict[str, Any]] = deque(maxlen=30)
         self._lock = threading.Lock()
         self.notifier.start()
+
+    def auth_config(self) -> AuthConfig:
+        return AuthConfig.load(self.db)
 
     def _on_result(self, target: Target, result: CheckResult) -> None:
         with self._lock:
@@ -156,6 +188,18 @@ class WebApp:
             "targets": targets,
             "events": self.events(),
             "telegram": self.telegram_json(),
+            "auth": self.auth_json(),
+        }
+
+    def auth_json(self) -> dict[str, Any]:
+        """Состояние входа. Ни хеша, ни токена — только признаки «задан»."""
+        config = self.auth_config()
+        return {
+            "enabled": config.enabled,
+            "password_set": config.has_password,
+            "password_source": config.password_source,
+            "token_set": bool(config.token),
+            "sessions": self.sessions.count(),
         }
 
     def telegram_json(self) -> dict[str, Any]:
@@ -275,6 +319,9 @@ class Handler(BaseHTTPRequestHandler):
     # Соединение живёт с keep-alive, поэтому без таймаута молчащий клиент
     # держал бы свой поток занятым до перезапуска службы.
     timeout = CONNECTION_TIMEOUT_SECONDS
+    # Прочитано ли тело текущего запроса. Сбрасывается в _dispatch на каждый
+    # запрос: экземпляр обработчика один на всё соединение.
+    _body_consumed = False
 
     @property
     def app(self) -> WebApp:
@@ -309,6 +356,9 @@ class Handler(BaseHTTPRequestHandler):
                 (r"^/api/import$", self._import),
                 (r"^/api/telegram$", self._telegram_settings),
                 (r"^/api/telegram/test$", self._telegram_test),
+                (r"^/api/login$", self._login),
+                (r"^/api/logout$", self._logout),
+                (r"^/api/auth$", self._auth_settings),
             ],
             guard=True,
         )
@@ -330,21 +380,94 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.MISDIRECTED_REQUEST,
             )
 
+    def _cookie(self, name: str) -> str:
+        """Значение cookie по имени. Разбор вручную — SimpleCookie на
+        испорченном заголовке молча теряет и остальные значения."""
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            key, _, value = part.partition("=")
+            if key.strip() == name:
+                return value.strip().strip('"')
+        return ""
+
+    def _authenticated(self, config: Optional[AuthConfig] = None) -> bool:
+        config = self.app.auth_config() if config is None else config
+        if not config.enabled:
+            return True
+        if token_matches(config, self.headers.get("Authorization")):
+            return True
+        return self.app.sessions.validate(self._cookie(SESSION_COOKIE))
+
+    def _require_auth(self, path: str) -> None:
+        """Третье звено цепочки: Host → вход → служебный заголовок."""
+        config = self.app.auth_config()
+        if not config.enabled:
+            return
+        if any(re.match(pattern, path) for pattern in _OPEN_PATHS):
+            return
+        if not self._authenticated(config):
+            raise ApiError("Требуется вход", HTTPStatus.UNAUTHORIZED)
+
+    def _error(self, message: str, status: int) -> None:
+        """Ответ об ошибке — с непрочитанным телом запроса на руках.
+
+        Отказать можно и не читая тело: так делают проверки Host, входа и
+        служебного заголовка. Оставленное в сокете, оно разобралось бы как
+        начало следующего запроса по тому же соединению — а браузеры их
+        переиспользуют, — и клиент получил бы 501 на строку, склеенную из
+        собственного JSON. Просто закрыть соединение мало: закрытие с
+        непрочитанными данными на входе даёт RST, и тогда клиент теряет ещё
+        и сам ответ. Поэтому тело дочитываем, а закрываем только когда его
+        слишком много.
+        """
+        self._drain_body()
+        self._send_json({"error": message}, status=status)
+
+    def _body_pending(self) -> bool:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return True  # непонятная длина — считаем, что в сокете что-то есть
+        return length > 0 and not self._body_consumed
+
+    def _drain_body(self) -> None:
+        if not self._body_pending():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.close_connection = True
+            return
+        if length > _MAX_DRAIN_BYTES:
+            # Столько уже не вычитываем — соединение придётся закрыть, и ответ
+            # до клиента может не дойти. Дальше этой границы он и не заслужил
+            # объяснений: законное тело в разы меньше.
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+            self._body_consumed = True
+        except OSError:
+            self.close_connection = True
+
     def _dispatch(self, routes: list[tuple[str, Callable]], guard: bool = False) -> None:
         path = urlparse(self.path).path
+        # Экземпляр обработчика живёт всё соединение, и признак нужно сбрасывать
+        # на каждый запрос, а не один раз при создании.
+        self._body_consumed = False
         for pattern, handler in routes:
             match = re.match(pattern, path)
             if not match:
                 continue
             try:
                 self._check_host()
+                self._require_auth(path)
                 if guard and self.headers.get(_GUARD_HEADER) != "1":
                     raise ApiError(
                         "Запрос отклонён: нет служебного заголовка", HTTPStatus.FORBIDDEN
                     )
                 handler(*match.groups())
             except ApiError as exc:
-                self._send_json({"error": str(exc)}, status=exc.status)
+                self._error(str(exc), exc.status)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 # Клиент отсоединился, не дождавшись ответа: отвечать некому,
                 # и записывать в журнал нечего — это рядовое событие, а при
@@ -352,16 +475,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             except Exception:  # noqa: BLE001 — служба не должна падать от одного запроса
                 log = append_error_log(traceback.format_exc())
-                self._send_json(
-                    {"error": f"Внутренняя ошибка, подробности в журнале: {log}"},
-                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                self._error(
+                    f"Внутренняя ошибка, подробности в журнале: {log}",
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
                 )
             return
-        self._send_json({"error": "Не найдено"}, status=HTTPStatus.NOT_FOUND)
+        self._error("Не найдено", HTTPStatus.NOT_FOUND)
 
     # ---------------------------------------------------------------- страницы
 
     def _page(self) -> None:
+        # «/» открыт для всех, но не вошедшему отдаёт форму входа, а не
+        # интерфейс: так закладка на страницу продолжает работать и после
+        # включения пароля.
+        if not self._authenticated():
+            self._send_bytes(
+                LOGIN_PAGE.encode("utf-8"), "text/html; charset=utf-8", csp=LOGIN_CSP
+            )
+            return
         self._send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8", csp=PAGE_CSP)
 
     def _favicon(self, _suffix: str = "svg") -> None:
@@ -370,6 +501,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send_bytes(FAVICON.encode("utf-8"), "image/svg+xml; charset=utf-8")
 
     def _healthz(self) -> None:
+        # Путь открыт без входа — его дёргает HEALTHCHECK контейнера, которому
+        # неоткуда взять пароль. Поэтому при включённой аутентификации он
+        # сообщает только то, что нужно проверке живости: состояние мониторинга
+        # и счётчик отказов — это уже сведения о службе.
+        if self.app.auth_config().enabled and not self._authenticated():
+            self._send_json({"ok": True})
+            return
         self._send_json(
             {
                 "ok": True,
@@ -539,6 +677,99 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(f"Не отправилось: {error}", HTTPStatus.BAD_GATEWAY)
         self._send_json({"sent": True})
 
+    # ---------------------------------------------------------------------- вход
+
+    def _session_cookie(self, token: str, ttl: int = SESSION_TTL_SECONDS) -> str:
+        parts = [
+            f"{SESSION_COOKIE}={token}",
+            "Path=/",
+            f"Max-Age={ttl}",
+            "HttpOnly",       # скрипт на странице до неё не дотянется
+            "SameSite=Strict",  # запрос с чужого сайта придёт без cookie
+        ]
+        # Служба сама не знает, стоит ли перед ней TLS: за прокси — да,
+        # на петле обычно нет. С флагом Secure на http:// браузер cookie
+        # просто не сохранит, поэтому решает тот, кто настраивает.
+        if env_flag("HTTPSCHECKER_COOKIE_SECURE"):
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _login(self) -> None:
+        config = self.app.auth_config()
+        if not config.has_password:
+            # Такое бывает, когда задан только токен: проверка входа включена,
+            # а входить нечем — форма должна сказать это прямо.
+            raise ApiError(
+                "Пароль не задан" + (": вход возможен только по токену" if config.enabled else ""),
+                HTTPStatus.BAD_REQUEST,
+            )
+
+        address = self.client_address[0] if self.client_address else "?"
+        wait = self.app.login_guard.retry_after(address)
+        if wait:
+            raise ApiError(
+                f"Слишком много неудачных попыток. Повторите через {int(wait // 60) + 1} мин",
+                HTTPStatus.TOO_MANY_REQUESTS,
+            )
+
+        password = str(self._json_body().get("password", ""))
+        if not verify_password(config.password_hash, password):
+            self.app.login_guard.failure(address)
+            raise ApiError("Неверный пароль", HTTPStatus.UNAUTHORIZED)
+
+        self.app.login_guard.success(address)
+        self._start_session()
+
+    def _start_session(self) -> None:
+        token = self.app.sessions.create()
+        self._send_json({"ok": True}, extra={"Set-Cookie": self._session_cookie(token)})
+
+    def _logout(self) -> None:
+        self.app.sessions.drop(self._cookie(SESSION_COOKIE))
+        self._send_json({"ok": True}, extra={"Set-Cookie": self._session_cookie("", ttl=0)})
+
+    def _auth_settings(self) -> None:
+        """Задать, сменить или снять пароль.
+
+        Когда вход ещё не настроен, пароль задаётся без подтверждения — иначе
+        включить его из интерфейса было бы нечем. Это осознанно: пока пароля
+        нет, любой, кто дотянулся до порта, и так распоряжается службой целиком.
+        """
+        payload = self._json_body()
+        config = self.app.auth_config()
+
+        # Подтверждение спрашиваем, только когда пароль есть: сюда и так не
+        # попасть без входа, а требование ввести несуществующий пароль сделало
+        # бы невозможным задать первый — например, при входе по токену.
+        if config.has_password and not verify_password(
+            config.password_hash, str(payload.get("current", ""))
+        ):
+            raise ApiError("Текущий пароль указан неверно", HTTPStatus.FORBIDDEN)
+
+        if payload.get("reset"):
+            if not config.has_password:
+                raise ApiError("Пароль и так не задан")
+            if config.password_source != "настройки":
+                raise ApiError(
+                    "Пароль задан не здесь, а через "
+                    f"{config.password_source}: убрать его можно только там же"
+                )
+            self.app.db.set_setting(SETTING_HASH, "")
+        else:
+            password = str(payload.get("password", ""))
+            problem = password_problem(password)
+            if problem:
+                raise ApiError(problem)
+            self.app.db.set_setting(SETTING_HASH, hash_password(password))
+
+        # Смена пароля обязана выгнать всех, иначе она ничего не меняет для
+        # того, кто уже вошёл — а именно от него пароль обычно и меняют.
+        self.app.sessions.drop_all()
+        if self.app.auth_config().enabled:
+            self._start_session()  # себя не выгоняем: выдаём новую сессию сразу
+        else:
+            self._send_json({"ok": True}, extra={"Set-Cookie": self._session_cookie("", ttl=0)})
+
     # ----------------------------------------------------------------- утилиты
 
     def _json_body(self, limit: int = _MAX_BODY_BYTES) -> dict[str, Any]:
@@ -549,9 +780,12 @@ class Handler(BaseHTTPRequestHandler):
         if length > limit:
             raise ApiError("Слишком большой запрос", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         if length <= 0:
+            self._body_consumed = True
             return {}
+        raw = self.rfile.read(length)
+        self._body_consumed = True  # в сокете ничего не осталось, см. _error
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ApiError("Тело запроса не является корректным JSON") from None
         except RecursionError:
@@ -564,9 +798,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("Ожидался объект JSON")
         return payload
 
-    def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+    def _send_json(
+        self,
+        payload: dict[str, Any],
+        status: int = HTTPStatus.OK,
+        extra: Optional[dict[str, str]] = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(body, "application/json; charset=utf-8", status=status)
+        self._send_bytes(body, "application/json; charset=utf-8", status=status, extra=extra)
 
     def _send_bytes(
         self,
@@ -590,6 +829,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         # История — сведения о ваших сервисах, оседать в кеше им незачем.
         self.send_header("Cache-Control", "no-store")
+        # Молча оборвать соединение — значит заставить клиента гадать.
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()

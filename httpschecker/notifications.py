@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 
 from . import APP_NAME, __version__
 from .urls import redact_url
-from .config import append_error_log
+from .config import append_error_log, resolve_secret
 from .db import Database
 from .formatting import iso_to_local
 from .models import CheckResult, NotifyState, Target
@@ -57,39 +57,6 @@ _KEYS = {
 DOWN = "down"
 RECOVERED = "recovered"
 STILL_DOWN = "still_down"
-
-# Кэш прочитанных файлов с секретами. Настройки перечитываются на каждый
-# результат проверки, а секрет меняется раз в жизни — читать файл каждый раз
-# незачем. Ключ кэша — время изменения и размер, так что подмена файла
-# подхватывается без перезапуска.
-_file_lock = threading.Lock()
-_file_cache: dict[str, tuple[int, int, str]] = {}
-_file_complaints: set[str] = set()
-
-
-def read_secret_file(path: str) -> str:
-    """Значение секрета из файла; пустая строка, если прочитать не удалось."""
-    try:
-        info = os.stat(path)
-        stamp = (info.st_mtime_ns, info.st_size)
-        with _file_lock:
-            cached = _file_cache.get(path)
-            if cached is not None and cached[:2] == stamp:
-                return cached[2]
-        with open(path, encoding="utf-8") as handle:
-            value = handle.read().strip()
-        with _file_lock:
-            _file_cache[path] = (*stamp, value)
-            _file_complaints.discard(path)
-        return value
-    except OSError as exc:
-        # Жалуемся один раз на путь: иначе журнал заполнится за минуты.
-        with _file_lock:
-            first = path not in _file_complaints
-            _file_complaints.add(path)
-        if first:
-            append_error_log(f"Не удалось прочитать секрет из {path}: {exc}")
-        return ""
 
 ALLOWED_API_SCHEMES = ("http", "https")
 
@@ -163,18 +130,7 @@ class TelegramConfig:
     def load(cls, db: Database) -> "TelegramConfig":
         def resolve(key: str) -> tuple[str, str]:
             """Значение и его источник, от самого приоритетного к запасному."""
-            stored = (db.get_setting(key, "") or "").strip()
-            if stored:
-                return stored, "настройки"
-            # Соглашение *_FILE: в окружении остаётся путь, а не сам секрет,
-            # поэтому токен не виден ни в docker inspect, ни в /proc/1/environ.
-            path = (os.environ.get(_KEYS[key] + "_FILE", "") or "").strip()
-            if path:
-                value = read_secret_file(path)
-                if value:
-                    return value, "файл"
-            env = (os.environ.get(_KEYS[key], "") or "").strip()
-            return env, "env" if env else ""
+            return resolve_secret(db.get_setting(key, ""), _KEYS[key])
 
         token, token_source = resolve("telegram_token")
         chat_id, chat_source = resolve("telegram_chat_id")

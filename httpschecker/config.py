@@ -1,10 +1,14 @@
-"""Пути к пользовательским данным и значения по умолчанию."""
+"""Пути к пользовательским данным, значения по умолчанию, чтение секретов.
+
+Нижний слой: модуль не импортирует ничего из соседей и потому доступен всем.
+"""
 
 from __future__ import annotations
 
 import os
 import re
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -41,12 +45,30 @@ MAX_REPEAT_MINUTES = 10080  # неделя
 # в осознанное действие.
 MAX_IMPORT_TARGETS = 1000
 
-# Веб-версия. Умолчание — петля: у интерфейса нет аутентификации, и служба,
-# доступная из сети, становится чужим инструментом для запросов от вашего имени.
-# В контейнере это переопределяется на 0.0.0.0 (иначе проброс порта не работает),
-# а ограничение обеспечивается публикацией порта на 127.0.0.1.
+# Веб-версия. Умолчание — петля: пароль включается по желанию, и служба без
+# него, доступная из сети, становится чужим инструментом для запросов от вашего
+# имени. В контейнере это переопределяется на 0.0.0.0 (иначе проброс порта не
+# работает), а ограничение обеспечивается публикацией порта на 127.0.0.1.
 WEB_PORT = 55667
 WEB_BIND = "127.0.0.1"
+
+# Вход в интерфейс. Значения здесь, а не в auth.py, по той же причине, по какой
+# здесь границы уведомлений: их читает и веб-слой, и модуль входа.
+# Срок жизни сессии. Полсуток — чтобы рабочий день не прерывался повторным
+# входом, но оставленная открытой вкладка не жила вечно.
+SESSION_TTL_SECONDS = 12 * 60 * 60
+# Потолок числа сессий. Каждая — это запись в словаре, но без предела поток
+# входов раздул бы его неограниченно; при переполнении вытесняется самая старая.
+MAX_SESSIONS = 64
+# Сколько неудачных попыток подряд с одного адреса допустимо и на сколько
+# затем закрывается вход. Проверка пароля стоит ~70 мс, то есть перебор и без
+# того медленный; блокировка добивает остаток смысла в нём.
+LOGIN_ATTEMPTS = 5
+LOCKOUT_SECONDS = 15 * 60
+SESSION_COOKIE = "httpschecker_session"
+# Короткий пароль обесценивает всё остальное: перебор идёт не через сеть,
+# а по украденному хешу, и там 70 мс на попытку уже никого не держат.
+MIN_PASSWORD_CHARS = 8
 
 # Имена, с которыми разрешено обращаться к службе. Проверка нужна против
 # перепривязки DNS: чужая страница может завести домен, который сначала ведёт
@@ -63,6 +85,14 @@ MAX_CONNECTIONS = 64
 CONNECTION_TIMEOUT_SECONDS = 30
 # Очередь принятых, но ещё не обслуженных подключений.
 LISTEN_BACKLOG = 32
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    """Булево значение из переменной окружения."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off", "нет")
 
 
 def allowed_hosts() -> frozenset[str]:
@@ -141,3 +171,59 @@ def append_error_log(message: str) -> Path:
     except OSError:
         pass  # некуда писать — не повод падать ещё раз
     return path
+
+
+# Кэш прочитанных файлов с секретами. Настройки перечитываются часто — на каждый
+# результат проверки и на каждый запрос к службе, — а секрет меняется раз в
+# жизни: читать файл каждый раз незачем. Ключ кэша — время изменения и размер,
+# так что подмена файла подхватывается без перезапуска.
+_file_lock = threading.Lock()
+_file_cache: dict[str, tuple[int, int, str]] = {}
+_file_complaints: set[str] = set()
+
+
+def read_secret_file(path: str) -> str:
+    """Значение секрета из файла; пустая строка, если прочитать не удалось."""
+    try:
+        info = os.stat(path)
+        stamp = (info.st_mtime_ns, info.st_size)
+        with _file_lock:
+            cached = _file_cache.get(path)
+            if cached is not None and cached[:2] == stamp:
+                return cached[2]
+        with open(path, encoding="utf-8") as handle:
+            value = handle.read().strip()
+        with _file_lock:
+            _file_cache[path] = (*stamp, value)
+            _file_complaints.discard(path)
+        return value
+    except OSError as exc:
+        # Жалуемся один раз на путь: иначе журнал заполнится за минуты.
+        with _file_lock:
+            first = path not in _file_complaints
+            _file_complaints.add(path)
+        if first:
+            append_error_log(f"Не удалось прочитать секрет из {path}: {exc}")
+        return ""
+
+
+def resolve_secret(
+    stored: str, env_name: str, sources: tuple[str, str, str] = ("настройки", "файл", "env")
+) -> tuple[str, str]:
+    """Значение и его источник: настройки → файл *_FILE → переменная окружения.
+
+    Соглашение *_FILE: в окружении остаётся путь, а не сам секрет, поэтому он
+    не виден ни в docker inspect, ни в /proc/1/environ. Порядок общий для
+    токена бота и пароля от интерфейса — заданное через интерфейс перекрывает
+    файл, а тот перекрывает переменную.
+    """
+    stored = (stored or "").strip()
+    if stored:
+        return stored, sources[0]
+    path = (os.environ.get(env_name + "_FILE", "") or "").strip()
+    if path:
+        value = read_secret_file(path)
+        if value:
+            return value, sources[1]
+    env = (os.environ.get(env_name, "") or "").strip()
+    return env, sources[2] if env else ""

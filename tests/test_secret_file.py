@@ -7,10 +7,10 @@ for k in list(os.environ):
     if k.startswith("TELEGRAM_"):
         del os.environ[k]
 
-from httpschecker import notifications
-from httpschecker.config import db_path, log_path
+from httpschecker import config
+from httpschecker.config import db_path, log_path, read_secret_file  # noqa: F401
 from httpschecker.db import Database
-from httpschecker.notifications import TelegramConfig, read_secret_file
+from httpschecker.notifications import TelegramConfig
 
 db = Database(db_path())
 secret = os.path.join(tmp, "telegram_token")
@@ -65,7 +65,7 @@ db.set_setting("telegram_token", "")
 print("\n=== запасной путь: если файла нет, берётся переменная ===")
 os.environ["TELEGRAM_BOT_TOKEN_FILE"] = os.path.join(tmp, "нет-такого")
 os.environ["TELEGRAM_BOT_TOKEN"] = "444:FROMENV"
-notifications._file_complaints.clear()
+config._file_complaints.clear()
 before = log_path().read_text(encoding="utf-8") if log_path().exists() else ""
 cfg = TelegramConfig.load(db)
 print(f"  токен={cfg.token!r} источник={cfg.token_source!r}")
