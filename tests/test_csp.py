@@ -142,7 +142,15 @@ try:
     # служит то, что кнопка мониторинга успела смениться с «…».
     import http.server, json, threading
 
-    def dump_with_state(auth):
+    def dump_with_state(auth, probe=""):
+        """Страница с подставным состоянием. probe — скрипт-измеритель.
+
+        Атрибут hidden сам по себе ничего не доказывает: правило с display в
+        нашей же таблице стилей перебивает браузерное [hidden]{display:none},
+        и «скрытая» кнопка остаётся на виду. Поэтому спрашиваем у браузера
+        вычисленный стиль. Измеритель дописывается к странице и отдаётся без
+        политики — сама страница при этом та же, что в службе.
+        """
         state = {"app": "HTTPSChecker", "db": "/data/history.db", "monitoring": True,
                  "retention_days": 30, "targets": [], "targets_max": MAX_TARGETS, "events": [],
                  "telegram": {"configured": False, "active": False, "enabled": True,
@@ -157,11 +165,14 @@ try:
                 elif self.path.startswith("/favicon"):
                     body, ctype, csp = FAVICON.encode(), "image/svg+xml", DATA_CSP
                 else:
-                    body, ctype, csp = PAGE.encode(), "text/html; charset=utf-8", PAGE_CSP
+                    html = PAGE.replace("</body>", probe + "</body>") if probe else PAGE
+                    body, ctype = html.encode(), "text/html; charset=utf-8"
+                    csp = None if probe else PAGE_CSP
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Content-Security-Policy", csp)
+                if csp:
+                    self.send_header("Content-Security-Policy", csp)
                 self.end_headers(); self.wfile.write(body)
             def log_message(self, *a): pass
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -181,16 +192,26 @@ try:
         ({"enabled": False, "password_set": False, "password_source": "",
           "token_set": False, "sessions": 0}, "вход не настроен", False),
     ):
-        dom = dump_with_state(auth)
+        # Измеритель пишет вычисленный стиль кнопки в её же текст: атрибут
+        # hidden браузер мог и проигнорировать, а display — это то, что
+        # человек действительно увидит.
+        probe = ('<script>setTimeout(() => { const b = document.getElementById("logout");'
+                 ' b.textContent = getComputedStyle(b).display; }, 3000)</script>')
+        dom = dump_with_state(auth, probe)
         pill = re.search(r'<span id="auth-state"[^>]*>([^<]*)</span>', dom)
-        logout = re.search(r'<button id="logout"([^>]*)>', dom)
+        logout = re.search(r'<button id="logout"[^>]*>([^<]*)</button>', dom)
         monitor = re.search(r'<button id="monitor"[^>]*>([^<]*)</button>', dom)
-        shown = "hidden" not in logout.group(1)
+        display = logout.group(1).strip()
+        shown = display != "none"
         count = re.search(r'<span id="count"[^>]*>([^<]*)</span>', dom)
         print(f"  enabled={auth['enabled']}: плашка {pill.group(1)!r}, "
-              f"кнопка «Выйти» видна: {shown}, счётчик {count.group(1)!r}")
+              f"кнопка «Выйти» display={display!r} (видна: {shown}), счётчик {count.group(1)!r}")
         assert monitor.group(1) != "…", "обновление страницы прервалось — ошибка в отрисовке"
-        assert pill.group(1) == expect_pill and shown is expect_logout
+        assert pill.group(1) == expect_pill
+        assert shown is expect_logout, (
+            f"при enabled={auth['enabled']} кнопка «Выйти» должна быть "
+            f"{'видна' if expect_logout else 'скрыта'}, а display={display!r}"
+        )
         assert count.group(1) == f"0 из {MAX_TARGETS}", "счётчик целей не отрисовался"
 finally:
     proc.terminate()

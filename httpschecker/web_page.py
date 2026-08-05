@@ -36,6 +36,11 @@ PAGE = """<!doctype html>
     }
   }
   * { box-sizing: border-box; }
+  /* Браузерное правило [hidden] { display: none } — часть его таблицы стилей,
+     и любое наше правило с display её перебивает. Без этой строки атрибут
+     hidden не действовал бы на кнопки: у них ниже задан display: inline-block,
+     и «скрытая» кнопка оставалась бы на виду. */
+  [hidden] { display: none !important; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
     font: 14px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;

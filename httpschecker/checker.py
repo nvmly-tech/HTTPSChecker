@@ -12,11 +12,11 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlparse
 
-from .config import MAX_URL_CHARS, USER_AGENT
+from .config import USER_AGENT
 from .models import CheckResult, Target, utc_now_iso
-from .urls import ALLOWED_SCHEMES, normalize_url, redact_url, validate_url  # noqa: F401
+from .urls import ALLOWED_SCHEMES, validate_url
 
 # Сколько байт тела читаем, чтобы убедиться, что соединение живое.
 _BODY_PROBE_BYTES = 2048
