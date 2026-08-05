@@ -38,6 +38,7 @@ from .config import (
     LISTEN_BACKLOG,
     MAX_CONNECTIONS,
     MAX_RETENTION_DAYS,
+    MAX_TARGETS,
     MIN_INTERVAL_SECONDS,
     SESSION_COOKIE,
     SESSION_TTL_SECONDS,
@@ -186,6 +187,7 @@ class WebApp:
             "monitoring": self.scheduler.running,
             "retention_days": int(self.db.get_setting("retention_days", str(DEFAULT_RETENTION_DAYS)) or 0),
             "targets": targets,
+            "targets_max": MAX_TARGETS,
             "events": self.events(),
             "telegram": self.telegram_json(),
             "auth": self.auth_json(),
@@ -291,6 +293,20 @@ class WebApp:
         other = self.db.get_target_by_url(url)
         if other is not None and other.id != allow_id:
             raise ApiError(f"Такой адрес уже добавлен: {redact_url(url)}", HTTPStatus.CONFLICT)
+
+    def require_capacity(self) -> None:
+        """Отбивает добавление сверх общего предела.
+
+        Планировщик перебирает весь список раз в секунду — при тысячах целей
+        одна эта выборка съедает заметную долю ядра.
+        """
+        count = self.db.count_targets()
+        if count >= MAX_TARGETS:
+            raise ApiError(
+                f"Больше {MAX_TARGETS} адресов держать нельзя, сейчас их {count}. "
+                "Удалите ненужные или выключите проверку у лишних.",
+                HTTPStatus.CONFLICT,
+            )
 
     def require_target(self, target_id: int) -> Target:
         target = self.db.get_target(target_id)
@@ -570,6 +586,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _create(self) -> None:
         target = self.app.parse_target(self._json_body())
+        self.app.require_capacity()
         self.app.require_free_url(target.url)
         target_id = self.app.db.add_target(target)
         self._send_json({"id": target_id})

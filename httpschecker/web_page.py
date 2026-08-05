@@ -125,6 +125,7 @@ PAGE = """<!doctype html>
   <section>
     <div class="head">
       <h2>Проверяемые адреса</h2>
+      <span id="count" class="muted"></span>
       <div class="spacer"></div>
       <span id="db" class="muted"></span>
     </div>
@@ -396,6 +397,9 @@ async function refresh() {
   try {
     const state = await api("/api/state");
     $("db").textContent = state.db;
+    // Про предел лучше узнавать заранее, а не из отказа при добавлении.
+    $("count").textContent = `${state.targets.length} из ${state.targets_max}`;
+    $("count").className = state.targets.length >= state.targets_max ? "warn" : "muted";
     $("monitor").textContent = state.monitoring ? "Остановить мониторинг" : "Запустить мониторинг";
     $("monitor-state").textContent = state.monitoring ? "работает" : "остановлен";
     $("monitor-state").className = "pill " + (state.monitoring ? "ok" : "muted");

@@ -17,10 +17,10 @@ from typing import Any, Callable, Optional
 from . import APP_NAME, __version__
 from .urls import normalize_url, redact_url
 from .config import (
-    MAX_IMPORT_TARGETS,
     MAX_NOTIFY_THRESHOLD,
     MAX_REPEAT_MINUTES,
     MAX_RETENTION_DAYS,
+    MAX_TARGETS,
 )
 from .db import Database
 from .models import Target
@@ -131,6 +131,20 @@ def import_bundle(
 
     settings = _parse_settings(raw_settings)
 
+    # Предел на файл сам по себе ничего не держит: повторными импортами целей
+    # накапливается сколько угодно. Считаем, сколько их станет после этого
+    # импорта, — при замене в базе остаётся ровно содержимое файла.
+    total = len(parsed) if replace else len(existing) + sum(1 for cur, _ in parsed if cur is None)
+    if total > MAX_TARGETS and total > len(existing):
+        # Условие двойное намеренно: если целей уже больше предела (список
+        # достался от старой версии), импорт, который их не добавляет, должен
+        # проходить — иначе такую установку нельзя было бы даже привести
+        # в порядок.
+        raise TransferError(
+            f"После импорта целей стало бы {total}, а держать можно не больше "
+            f"{MAX_TARGETS}: сейчас их {len(existing)}"
+        )
+
     added = updated = removed = 0
     changed_ids: list[int] = []
     removed_ids: list[int] = []
@@ -191,10 +205,10 @@ def _validate_shape(payload: Any) -> tuple[list, dict]:
     targets = payload.get("targets", [])
     if not isinstance(targets, list):
         raise TransferError("Поле targets должно быть списком")
-    if len(targets) > MAX_IMPORT_TARGETS:
+    if len(targets) > MAX_TARGETS:
         raise TransferError(
-            f"В файле {len(targets)} адресов, за раз принимается не больше "
-            f"{MAX_IMPORT_TARGETS}: планировщик перебирает весь список каждую секунду"
+            f"В файле {len(targets)} адресов, а всего их можно держать не больше "
+            f"{MAX_TARGETS}: планировщик перебирает весь список каждую секунду"
         )
 
     settings = payload.get("settings", {})

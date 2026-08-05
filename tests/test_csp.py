@@ -7,6 +7,7 @@ import os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 from support import ROOT, require_browser
 
 BROWSER = require_browser()
+from httpschecker.config import MAX_TARGETS
 from httpschecker.web_page import DATA_CSP, FAVICON, LOGIN_CSP, LOGIN_PAGE, PAGE, PAGE_CSP
 
 print("=== политика ===")
@@ -143,7 +144,7 @@ try:
 
     def dump_with_state(auth):
         state = {"app": "HTTPSChecker", "db": "/data/history.db", "monitoring": True,
-                 "retention_days": 30, "targets": [], "events": [],
+                 "retention_days": 30, "targets": [], "targets_max": MAX_TARGETS, "events": [],
                  "telegram": {"configured": False, "active": False, "enabled": True,
                               "token_set": False, "token_source": "", "chat_id": "",
                               "chat_source": "", "threshold": 2, "repeat_minutes": 60,
@@ -185,9 +186,12 @@ try:
         logout = re.search(r'<button id="logout"([^>]*)>', dom)
         monitor = re.search(r'<button id="monitor"[^>]*>([^<]*)</button>', dom)
         shown = "hidden" not in logout.group(1)
-        print(f"  enabled={auth['enabled']}: плашка {pill.group(1)!r}, кнопка «Выйти» видна: {shown}")
+        count = re.search(r'<span id="count"[^>]*>([^<]*)</span>', dom)
+        print(f"  enabled={auth['enabled']}: плашка {pill.group(1)!r}, "
+              f"кнопка «Выйти» видна: {shown}, счётчик {count.group(1)!r}")
         assert monitor.group(1) != "…", "обновление страницы прервалось — ошибка в отрисовке"
         assert pill.group(1) == expect_pill and shown is expect_logout
+        assert count.group(1) == f"0 из {MAX_TARGETS}", "счётчик целей не отрисовался"
 finally:
     proc.terminate()
     try: proc.wait(timeout=10)

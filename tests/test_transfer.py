@@ -4,7 +4,7 @@ from support import ROOT, clean_env, free_port, wait_until
 
 from httpschecker.db import Database
 from httpschecker.models import CheckResult, Target
-from httpschecker.config import MAX_IMPORT_TARGETS
+from httpschecker.config import MAX_TARGETS, MAX_URL_CHARS
 from httpschecker.transfer import EXPORT_FORMAT, TransferError, export_bundle, import_bundle
 from httpschecker.web import WebApp
 
@@ -161,20 +161,63 @@ except TransferError as exc:
 for app in (src_app, dst_app, probe_app, legacy_app):
     app.close()
 
-print("\n=== 11. предел на число целей в одном файле ===")
+print("\n=== 11. предел на число целей ===")
 capped, cap_app = fresh("cap.db")
-ok = {"format": EXPORT_FORMAT, "settings": {}, "targets": [
-    {"url": f"https://h{i}.example", "interval_seconds": 300, "timeout_seconds": 5}
-    for i in range(MAX_IMPORT_TARGETS)]}
-assert import_bundle(capped, ok, cap_app.parse_target)["added"] == MAX_IMPORT_TARGETS
-too_many = dict(ok, targets=ok["targets"] + [
-    {"url": "https://one-more.example", "interval_seconds": 300, "timeout_seconds": 5}])
+def make_bundle(start, count):
+    return {"format": EXPORT_FORMAT, "settings": {}, "targets": [
+        {"url": f"https://h{i}.example", "interval_seconds": 300, "timeout_seconds": 5}
+        for i in range(start, start + count)]}
+
+full = make_bundle(0, MAX_TARGETS)
+assert import_bundle(capped, full, cap_app.parse_target)["added"] == MAX_TARGETS
+print(f"  ровно {MAX_TARGETS} принято, в базе {capped.count_targets()}")
 try:
-    import_bundle(capped, too_many, cap_app.parse_target)
-    raise AssertionError("предел не сработал")
+    import_bundle(capped, make_bundle(0, MAX_TARGETS + 1), cap_app.parse_target)
+    raise AssertionError("предел на файл не сработал")
 except TransferError as exc:
-    print(" ", str(exc)[:88])
-    assert str(MAX_IMPORT_TARGETS) in str(exc)
+    print(" ", str(exc)[:92])
+    assert str(MAX_TARGETS) in str(exc)
+
+# Главное: предел на файл сам по себе ничего не держит — до этой правки
+# вторая порция просто добавлялась к первой.
+try:
+    import_bundle(capped, make_bundle(MAX_TARGETS, 10), cap_app.parse_target)
+    raise AssertionError("вторым импортом целей стало больше предела")
+except TransferError as exc:
+    print(" ", str(exc)[:92])
+assert capped.count_targets() == MAX_TARGETS, "отказ всё же что-то записал"
+
+# Повторный импорт того же файла ничего не добавляет и потому проходит,
+# хотя целей уже ровно предел.
+assert import_bundle(capped, full, cap_app.parse_target)["added"] == 0
+print(f"  повторный импорт того же файла проходит: целей по-прежнему {capped.count_targets()}")
+
+# Замена ставит ровно содержимое файла, поэтому меньший файл проходит.
+summary = import_bundle(capped, make_bundle(0, 5), cap_app.parse_target, replace=True)
+print(f"  замена на файл из 5 адресов: удалено {summary['removed']}, "
+      f"осталось {capped.count_targets()}")
+assert capped.count_targets() == 5
+
+# Установка, переросшая предел до его появления (база от старой версии),
+# не должна оказаться запертой: импорт, который целей не добавляет, обязан
+# проходить, иначе такой список нельзя даже привести в порядок.
+for i in range(MAX_TARGETS + 20):
+    if capped.get_target_by_url(f"https://old{i}.example") is None:
+        capped.add_target(Target(url=f"https://old{i}.example", interval_seconds=300,
+                                 timeout_seconds=5))
+over = capped.count_targets()
+existing_urls = [t.url for t in capped.list_targets()][:50]
+same = {"format": EXPORT_FORMAT, "settings": {}, "targets": [
+    {"url": url, "interval_seconds": 600, "timeout_seconds": 5} for url in existing_urls]}
+summary = import_bundle(capped, same, cap_app.parse_target)
+print(f"  при {over} целях (сверх предела) импорт без добавления проходит: "
+      f"обновлено {summary['updated']}, целей осталось {capped.count_targets()}")
+assert summary["added"] == 0 and capped.count_targets() == over
+try:
+    import_bundle(capped, make_bundle(9000, 1), cap_app.parse_target)
+    raise AssertionError("сверх предела всё же добавилось")
+except TransferError as exc:
+    print(" ", str(exc)[:92])
 
 print("\n=== 12. сбой посреди записи откатывает импорт целиком ===")
 tx, tx_app = fresh("tx.db")
@@ -250,17 +293,23 @@ try:
         print("  тело 2 МБ:", e.code)
         assert e.code == 413
 
-    # Список должен быть заведомо больше общего предела в 64 КБ, иначе проверка
-    # не докажет, что для импорта поднят собственный.
+    # Тело должно быть заведомо больше общего предела в 64 КБ, иначе проверка
+    # не докажет, что для импорта поднят собственный. Предельное число целей
+    # с обычными адресами весит всего 7 КБ, поэтому берём худший случай —
+    # адреса предельной длины: так выглядит настоящий тяжёлый файл переноса.
+    padding = "x" * (MAX_URL_CHARS - 40)
     big = {"format": EXPORT_FORMAT, "settings": {}, "targets": [
-        {"url": f"https://host{i}.example", "interval_seconds": 300, "timeout_seconds": 5}
-        for i in range(MAX_IMPORT_TARGETS)]}
+        {"url": f"https://host{i}.example/{padding}", "interval_seconds": 300,
+         "timeout_seconds": 5}
+        for i in range(MAX_TARGETS)]}
     size = len(json.dumps(big))
     assert size > 64 * 1024, f"тело всего {size} байт — общий предел бы не сработал"
-    r, summary = call("/api/import", big)
-    print(f"  {MAX_IMPORT_TARGETS} адресов ({size // 1024} КБ, общий предел тела 64 КБ):",
-          summary["added"], "добавлено")
-    assert summary["added"] == MAX_IMPORT_TARGETS, "большой список не прошёл — предел тела слишком мал"
+    # Замена, а не объединение: в базе уже есть цели из импорта выше, и вместе
+    # с этими ста вышло бы больше общего предела.
+    r, summary = call("/api/import", dict(big, replace=True))
+    print(f"  {MAX_TARGETS} адресов предельной длины ({size // 1024} КБ, "
+          f"общий предел тела 64 КБ):", summary["added"], "добавлено")
+    assert summary["added"] == MAX_TARGETS, "большой список не прошёл — предел тела слишком мал"
 finally:
     proc.terminate()
     try: proc.wait(timeout=10)

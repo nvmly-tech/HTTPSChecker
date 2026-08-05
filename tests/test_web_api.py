@@ -113,6 +113,40 @@ try:
             print(f"  {str(payload.get('url'))[:24]:<26} -> {e.code} {msg[:46]}")
             assert e.code == 400 and expect.lower() in msg.lower()
 
+    print("-- общий предел на число целей --")
+    from httpschecker.config import MAX_TARGETS
+    st, state = call("/api/state")
+    have = len(state["targets"])
+    print(f"  сейчас {have} из {state['targets_max']}, добираем до предела")
+    for i in range(MAX_TARGETS - have):
+        call("/api/targets", {"url": f"https://cap{i}.example", "interval_seconds": 300,
+                              "timeout_seconds": 5, "enabled": False})
+    st, state = call("/api/state")
+    assert len(state["targets"]) == MAX_TARGETS, f"завелось {len(state['targets'])}"
+    try:
+        call("/api/targets", {"url": "https://one-more.example", "interval_seconds": 300,
+                              "timeout_seconds": 5})
+        raise AssertionError("цель сверх предела заведена")
+    except urllib.error.HTTPError as e:
+        msg = json.loads(e.read())["error"]
+        print(f"  ещё один адрес -> {e.code} {msg[:60]}")
+        assert e.code == 409 and str(MAX_TARGETS) in msg
+    # Предел не должен мешать править уже заведённые цели.
+    st, r = call(f"/api/targets/{tid}", {"url": SITE + "/", "interval_seconds": 900,
+                                         "timeout_seconds": 7, "method": "HEAD",
+                                         "allow_private_redirects": True})
+    print(f"  правка существующей при полном списке -> {st}")
+    call(f"/api/targets/{state['targets'][-1]['id']}/delete", {})
+    st, r = call("/api/targets", {"url": "https://one-more.example", "interval_seconds": 300,
+                                  "timeout_seconds": 5, "enabled": False})
+    print(f"  после удаления одной место освободилось -> {st}")
+    call(f"/api/targets/{r['id']}/delete", {})
+    for i in range(MAX_TARGETS - have):
+        t = [x for x in call("/api/state")[1]["targets"] if x["url"] == f"https://cap{i}.example"]
+        if t:
+            call(f"/api/targets/{t[0]['id']}/delete", {})
+    print(f"  прибрано, целей снова {len(call('/api/state')[1]['targets'])}")
+
     print("-- запрос без служебного заголовка отклоняется --")
     try:
         call("/api/targets", {"url": "https://x/", "interval_seconds": 60, "timeout_seconds": 5}, guard=False)

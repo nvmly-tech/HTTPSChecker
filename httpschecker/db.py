@@ -265,6 +265,12 @@ class Database:
             rows = self._conn.execute(sql).fetchall()
         return [_row_to_target(r) for r in rows]
 
+    def count_targets(self) -> int:
+        """Сколько целей заведено. Отдельный запрос вместо len(list_targets()):
+        для проверки предела не нужны ни объединение с историей, ни объекты."""
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM targets").fetchone()[0])
+
     def get_target_by_url(self, url: str) -> Optional[Target]:
         """Цель с таким адресом или None. Адрес уникален начиная со схемы 5."""
         with self._lock:
