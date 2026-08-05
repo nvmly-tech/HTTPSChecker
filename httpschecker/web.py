@@ -42,6 +42,7 @@ from .config import (
     MIN_INTERVAL_SECONDS,
     SESSION_COOKIE,
     SESSION_TTL_SECONDS,
+    STALL_SECONDS,
     allowed_hosts,
     append_error_log,
     env_flag,
@@ -517,20 +518,30 @@ class Handler(BaseHTTPRequestHandler):
         self._send_bytes(FAVICON.encode("utf-8"), "image/svg+xml; charset=utf-8")
 
     def _healthz(self) -> None:
+        # «Живой» и «работающий» — разные вещи. Процесс, который отвечает, но
+        # перестал проверять адреса, снаружи выглядит здоровым, и без этой
+        # проверки замерший планировщик не заметил бы никто.
+        stalled = self.app.scheduler.stalled_for()
+        broken = stalled is not None and stalled > STALL_SECONDS
+        status = HTTPStatus.SERVICE_UNAVAILABLE if broken else HTTPStatus.OK
+
         # Путь открыт без входа — его дёргает HEALTHCHECK контейнера, которому
         # неоткуда взять пароль. Поэтому при включённой аутентификации он
-        # сообщает только то, что нужно проверке живости: состояние мониторинга
-        # и счётчик отказов — это уже сведения о службе.
+        # сообщает только исход: состояние мониторинга и счётчик отказов — это
+        # уже сведения о службе.
         if self.app.auth_config().enabled and not self._authenticated():
-            self._send_json({"ok": True})
+            self._send_json({"ok": not broken}, status=status)
             return
-        self._send_json(
-            {
-                "ok": True,
-                "monitoring": self.app.scheduler.running,
-                "connections_refused": getattr(self.server, "refused", 0),
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": not broken,
+            "monitoring": self.app.scheduler.running,
+            "connections_refused": getattr(self.server, "refused", 0),
+        }
+        if stalled is not None:
+            payload["scheduler_idle_seconds"] = int(stalled)
+        if broken:
+            payload["error"] = f"планировщик молчит {int(stalled)} с"
+        self._send_json(payload, status=status)
 
     def _state(self) -> None:
         self._send_json(self.app.state_json())
@@ -854,6 +865,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def log_request(self, code: Any = "-", size: Any = "-") -> None:
+        """Удачные проверки живости в журнал не пишем.
+
+        За ними ходят двое — HEALTHCHECK контейнера раз в 30 секунд и
+        собственный сторож раз в 10, — и это одиннадцать тысяч строк в сутки,
+        за которыми не видно настоящих обращений. Неудачные остаются: они как
+        раз то, ради чего журнал читают.
+        """
+        try:
+            numeric = int(code)
+        except (TypeError, ValueError):
+            numeric = 0
+        if numeric < 400 and urlparse(self.path).path == "/healthz":
+            return
+        super().log_request(code, size)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Свой формат: журнал контейнера читают как поток, без имени хоста.

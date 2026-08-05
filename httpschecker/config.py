@@ -14,6 +14,18 @@ from pathlib import Path
 
 from . import APP_NAME
 
+def env_int(name: str, default: int) -> int:
+    """Целое из переменной окружения; при мусоре — умолчание и жалоба в вывод."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"{name}={raw!r} — не число, беру {default}", file=sys.stderr, flush=True)
+        return default
+
+
 DEFAULT_INTERVAL_SECONDS = 300
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_RETENTION_DAYS = 30
@@ -87,6 +99,21 @@ MAX_CONNECTIONS = 64
 CONNECTION_TIMEOUT_SECONDS = 30
 # Очередь принятых, но ещё не обслуженных подключений.
 LISTEN_BACKLOG = 32
+
+# Надзор за собой. Служба — один процесс, и restart: unless-stopped поднимает её
+# после падения, но не после зависания: политика перезапуска смотрит на код
+# выхода, а не на HEALTHCHECK. Поэтому зависание нужно превратить в падение.
+#
+# Планировщик тикает раз в секунду. Молчание дольше минуты — это уже не задержка,
+# а остановка: он либо умер, либо стоит на блокировке.
+STALL_SECONDS = env_int("HTTPSCHECKER_STALL_SECONDS", 60)
+# Через сколько секунд подтверждённого зависания выходить, чтобы Docker поднял
+# заново. Больше порога отчёта намеренно: сообщать о неполадке лучше рано,
+# а перезапускать — поздно, потому что перезапуск сам по себе разрушителен.
+# Ноль отключает надзор.
+WATCHDOG_SECONDS = env_int("HTTPSCHECKER_WATCHDOG_SECONDS", 180)
+# Как часто сторож смотрит на службу.
+WATCHDOG_INTERVAL_SECONDS = env_int("HTTPSCHECKER_WATCHDOG_INTERVAL", 10)
 
 
 def env_flag(name: str, default: bool = False) -> bool:

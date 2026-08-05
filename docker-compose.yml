@@ -3,6 +3,9 @@ services:
     build: .
     image: httpschecker:latest
     container_name: httpschecker
+    # Поднимает контейнер после падения. На «unhealthy» политика перезапуска
+    # не смотрит вовсе — поэтому зависание служба превращает в падение сама:
+    # см. сторожа в README и HTTPSCHECKER_WATCHDOG_SECONDS ниже.
     restart: unless-stopped
     ports:
       # Только петля. Пароль включается по желанию, и без него служба не должна
@@ -41,6 +44,12 @@ services:
       # Ставьте 1, если перед службой стоит TLS: тогда cookie сессии получит
       # флаг Secure. На http:// с этим флагом браузер её просто не сохранит.
       # HTTPSCHECKER_COOKIE_SECURE: "1"
+      #
+      # Сторож: через сколько секунд подтверждённого зависания выходить, чтобы
+      # restart поднял службу заново. 0 отключает надзор — тогда зависшая
+      # служба останется зависшей. Отчёт о неполадке в /healthz появляется
+      # раньше, через HTTPSCHECKER_STALL_SECONDS (по умолчанию 60).
+      # HTTPSCHECKER_WATCHDOG_SECONDS: "180"
     # secrets:
     #   - telegram_token
     #   - httpschecker_password_hash

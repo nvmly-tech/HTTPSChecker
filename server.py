@@ -15,29 +15,22 @@ import traceback
 from httpschecker import APP_NAME, __version__
 from httpschecker.config import (
     DEFAULT_RETENTION_DAYS,
+    STALL_SECONDS,
+    WATCHDOG_SECONDS,
     WEB_BIND,
     WEB_PORT,
     append_error_log,
     db_path,
+    env_int,
 )
 from httpschecker.db import Database
+from httpschecker.watchdog import Watchdog, exit_process, http_alive, make_probe
 from httpschecker.web import build_server
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        print(f"{name}={raw!r} — не число, беру {default}", file=sys.stderr, flush=True)
-        return default
 
 
 def main() -> int:
     bind = os.environ.get("HTTPSCHECKER_BIND", WEB_BIND).strip() or WEB_BIND
-    port = _env_int("HTTPSCHECKER_PORT", WEB_PORT)
+    port = env_int("HTTPSCHECKER_PORT", WEB_PORT)
 
     db = Database(db_path())
     removed = db.purge_old_checks(
@@ -83,13 +76,26 @@ def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, stop)
 
+    # Надзор за собой: restart: unless-stopped поднимает контейнер после
+    # падения, но зависание падением не считается — политика смотрит на код
+    # выхода, а HEALTHCHECK лишь красит контейнер и никого не трогает.
+    # Сторож превращает одно в другое.
+    watchdog = Watchdog(
+        probe=make_probe(app.scheduler.stalled_for, STALL_SECONDS,
+                         lambda: http_alive(port)),
+        on_stall=lambda reason: exit_process(reason, graceful=stopping.set),
+    )
+    watchdog.start()
+
     print(
         f"{APP_NAME} {__version__} слушает http://{bind}:{port} · база {db.path}"
-        + (f" · удалено старых записей: {removed}" if removed else ""),
+        + (f" · удалено старых записей: {removed}" if removed else "")
+        + (f" · сторож: {WATCHDOG_SECONDS} с" if WATCHDOG_SECONDS > 0 else " · сторож отключён"),
         flush=True,
     )
 
     stopping.wait()
+    watchdog.stop()
     server.shutdown()
     worker.join(timeout=10)
     server.server_close()

@@ -41,6 +41,12 @@ class Scheduler:
         self._state_lock = threading.Lock()
         self._next_run: dict[int, float] = {}   # target_id -> monotonic-время следующего запуска
         self._inflight: set[int] = set()
+        # Пульс для надзора. Читается и пишется без блокировки намеренно: если
+        # цикл встал именно на _state_lock, сторож, взявший ту же блокировку,
+        # встал бы вместе с ним и молчал вместо тревоги. Присваивание float
+        # атомарно, и большей точности здесь не нужно.
+        self._last_tick = 0.0
+        self._wanted = False   # мониторинг должен работать (а не «остановлен кнопкой»)
 
     # ----------------------------------------------------------- жизненный цикл
 
@@ -52,15 +58,31 @@ class Scheduler:
         if self.running:
             return
         self._stop.clear()
+        self._last_tick = time.monotonic()   # до старта потока: иначе он мгновенно «замерший»
+        self._wanted = True
         self._thread = threading.Thread(target=self._loop, name="scheduler", daemon=True)
         self._thread.start()
 
     def stop(self, wait: bool = True) -> None:
+        self._wanted = False
         self._stop.set()
         thread = self._thread
         if wait and thread is not None:
             thread.join(timeout=_TICK_SECONDS * 3)
         self._thread = None
+
+    def stalled_for(self) -> Optional[float]:
+        """Сколько секунд планировщик не подавал признаков жизни.
+
+        None — мониторинг остановлен намеренно, следить не за чем. Разница
+        существенная: без неё нажатая кнопка «Остановить» выглядела бы
+        поломкой, а сторож перезапускал бы службу за то, что её попросили
+        не работать. Умерший поток и вставший на блокировке дают одно и то
+        же число — обоих видно по молчанию.
+        """
+        if not self._wanted:
+            return None
+        return max(0.0, time.monotonic() - self._last_tick)
 
     def shutdown(self) -> None:
         self.stop()
@@ -103,6 +125,9 @@ class Scheduler:
                 self._tick()
             except Exception:  # noqa: BLE001 — планировщик не должен умирать от одной ошибки
                 pass
+            # Отметка после тика, а не до: она означает «оборот завершён».
+            # Зависший внутри _tick цикл так и останется молчащим.
+            self._last_tick = time.monotonic()
             self._stop.wait(_TICK_SECONDS)
 
     def _tick(self) -> None:
