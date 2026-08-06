@@ -508,6 +508,11 @@ class Handler(BaseHTTPRequestHandler):
                         "Запрос отклонён: нет служебного заголовка", HTTPStatus.FORBIDDEN
                     )
                 handler(*match.groups())
+                # И после удачного ответа тоже: обработчикам вроде toggle или
+                # delete тело не нужно, они его не читают, — а страница шлёт
+                # пустой объект. Эти два байта иначе остаются в сокете и
+                # склеиваются со следующим запросом по тому же соединению.
+                self._drain_body()
             except ApiError as exc:
                 self._error(str(exc), exc.status)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
